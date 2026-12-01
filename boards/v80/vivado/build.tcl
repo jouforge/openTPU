@@ -108,7 +108,7 @@ if {![file exists $marker]} {
   foreach {path ref} {
     bcu1525/constraints/otpu_hbm_ch.tcl otpu_hbm_cs
     bcu1525/constraints/otpu_mxu_stage.tcl otpu_mxu_stage
-    v80/constraints/posted_count.tcl otpu_v80_sys
+    v80/constraints/otpu_v80_sys.tcl otpu_v80_sys
   } {
     set f $root/boards/$path
     add_files -fileset constrs_1 -norecurse $f

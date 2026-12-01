@@ -6,6 +6,9 @@ foreach name {otpu_hbm_ch v80_count} {
     error "$name: expected crossings for eight HBM channels"
   }
 }
+if {![info exists ::otpu::ok(v80_cal)] || $::otpu::ok(v80_cal) != 1} {
+  error "expected the V80 memory-ready status crossing"
+}
 set stages [get_cells -quiet -hier -filter {ORIG_REF_NAME == otpu_mxu_stage || REF_NAME == otpu_mxu_stage}]
 if {![llength $stages] || ![info exists ::otpu_mxu_stage_ok] || $::otpu_mxu_stage_ok != [llength $stages]} {
   error "expected constrained crossings for all [llength $stages] MXU posted-beat stages"

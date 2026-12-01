@@ -1,6 +1,7 @@
 # The posted-weight completion count crosses from the final aclk stage
 # to the native adapter's first Gray synchronizer on clk (one bus per channel).
 namespace eval ::otpu {}
+set v80_mem_clk {}
 for {set j 0} {$j < 8} {incr j} {
   set d [get_cells -quiet "u_board/u_mem/g_pc.pg1_reg?$j?\[*\]"]
   if {![llength $d]} {
@@ -23,7 +24,20 @@ for {set j 0} {$j < 8} {incr j} {
   }
   set ta [get_property PERIOD $launch]
   set tc [get_property PERIOD $capture]
+  set v80_mem_clk $launch
   set_max_delay -datapath_only -from $g -to $dp $ta
   set_bus_skew -from $g -to $dp [expr {min($ta,$tc)}]
   incr ::otpu::ok(v80_count)
+}
+
+# AMR releases the memory reset on aclk. Its steady ready level feeds the
+# board's two-flop calibration synchronizers. Bound the path into stage one
+# to a core period, as on the other openTPU boards. Stage two stays timed.
+set v80_cal [get_cells -quiet {u_board/cal_s1_reg*}]
+set v80_core_clk [get_clocks -quiet -of_objects [get_pins -quiet -of_objects $v80_cal -filter {REF_PIN_NAME == C}]]
+if {[llength $v80_cal] && [llength $v80_mem_clk] == 1 && [llength $v80_core_clk] == 1} {
+  set_max_delay -datapath_only -from $v80_mem_clk -to $v80_cal [get_property PERIOD $v80_core_clk]
+  incr ::otpu::ok(v80_cal)
+} else {
+  lappend ::otpu::fail "V80 calibration status: [llength $v80_cal] first-stage registers, '$v80_mem_clk' -> '$v80_core_clk'"
 }
