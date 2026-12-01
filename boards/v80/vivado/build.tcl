@@ -144,3 +144,7 @@ foreach delay {max min} {
   set path [get_timing_paths -delay_type $delay -max_paths 1]
   if {$path eq "" || [get_property SLACK $path] < 0} {error "$delay timing did not close"}
 }
+# Hand off both segments and the RPU hardware description to the AMR firmware build.
+set xsa $proj_dir/$proj_name.xsa
+write_hw_platform -force -fixed $xsa
+validate_hw_platform -verbose $xsa

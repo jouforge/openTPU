@@ -16,6 +16,7 @@ amr_vivado_designs repository. The build reads its scripts, IP and constraints.
 ```sh
 python -m pip install -e .
 export AMR="$HOME/workspace/amr/build_v80/amr_vivado_designs/alveo_v80/platforms/v80_base"
+export OUT="$PWD/build/vivado_v80"
 make -C boards/v80 core     # accelerator only, out-of-context utilization
 make -C boards/v80 bd       # validate the block design, clocks and address map
 make -C boards/v80 synth
@@ -25,8 +26,29 @@ make -C boards/v80 impl
 `PYTHON`, `VIVADO`, `JOBS` and `OUT` override the interpreter, tool binary, job
 count and build directory. The default output root is `build/vivado_v80`.
 The build reports setup, hold, routing, DRC and hierarchical resource use.
-The Versal flow produces separate boot and PL PDIs. The live-load image is
-`v80_base_wrapper_pld.pdi` from the completed implementation.
+The Versal flow produces separate boot and PL PDIs and validates the hardware
+handoff in `project/v80_base.xsa`. For a PL reload onto an existing AMR boot,
+compare its routed checkpoint with the new one in Vivado. Use the initial
+checkpoint from the build that produced the board's running boot image.
+
+```tcl
+pr_verify -initial $amr_routed_dcp -additional $opentpu_routed_dcp
+```
+
+Inspect the new PL image with `bootgen -arch versal -read "$PL_PDI" ih`.
+Its `CONFIG_MASTER` parent ID must match the boot UUID reported by AMI on
+the card. When the checks pass, use `v80_base_wrapper_pld.pdi` for live
+loading. See [AMD's segmented configuration flow](https://github.com/Xilinx/Vivado-Design-Tutorials/blob/2025.2/Versal/Boot_and_Config/Segmented_Configuration/README.md#dynamic-reload-of-a-pl-image).
+
+To build an AMR boot image for the new hardware, run the V80 firmware build
+in a fresh output directory with the matching AMD tools on `PATH`. This
+produces the board support package, AMC firmware and OSPI image on disk.
+
+```sh
+mkdir -p "$OUT/amr-fw"
+cd "$OUT/amr-fw"
+"$HOME/workspace/amr/fw/AMC/scripts/build.sh" -xsa "$OUT/project/v80_base.xsa" -profile v80
+```
 
 ## Bring-up
 
