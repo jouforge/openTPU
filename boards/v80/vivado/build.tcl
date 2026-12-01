@@ -1,0 +1,146 @@
+# Build in a separate directory, using the board files and IP from AMD's AMR design.
+set root [file normalize [file join [file dirname [info script]] ../../..]]
+lassign $argv out amr stage jobs
+set out [file normalize $out]
+set amr [file normalize $amr]
+source $out/target.tcl
+set proj_name v80_base
+set proj_dir $out/project
+set marker $out/.bd_ready
+set bd_inputs [list [info script] $amr/scripts/config_bd.tcl $out/target.tcl $out/otpu_v80_ports.v]
+set bd_digest [exec sha256sum {*}$bd_inputs]
+if {[file exists $proj_dir/$proj_name.xpr]} {
+  if {![file exists $marker]} {error "incomplete project in $out; select a fresh OUT"}
+  set f [open $marker r]
+  set previous [read -nonewline $f]
+  close $f
+  if {$bd_digest ne $previous} {error "block design inputs changed; select a fresh OUT"}
+  open_project $proj_dir/$proj_name.xpr
+  open_bd_design [get_files $proj_name.bd]
+} else {
+  create_project $proj_name $proj_dir -part $PART
+  set_property board_part [get_board_parts *:v80:* -latest_file_version] [current_project]
+  set_property segmented_configuration true [current_project]
+  set_property ip_repo_paths $amr/ip [current_project]
+  update_ip_catalog
+  add_files -fileset constrs_1 [list $amr/xdc/impl.xdc $amr/xdc/impl.pins.xdc]
+  set_property used_in_synthesis false [get_files *impl*.xdc]
+  foreach f $RTL {add_files -norecurse $root/rtl/$f}
+  add_files -norecurse [list $out/otpu_v80_ports.v $out/otpu_v80_config.vh]
+  set_property include_dirs [list $out] [current_fileset]
+  update_compile_order -fileset sources_1
+  source $amr/scripts/config_bd.tcl
+}
+if {![file exists $marker]} {
+  if {![llength [get_files -quiet $out/otpu_v80_config.vh]]} {
+    add_files -norecurse $out/otpu_v80_config.vh
+  }
+  create_bd_cell -type module -reference otpu_v80_ports accelerator
+  connect_bd_net [get_bd_pins cips/pl0_ref_clk] [get_bd_pins accelerator/clk]
+  connect_bd_net [get_bd_pins proc_sys_reset_0/peripheral_aresetn] [get_bd_pins accelerator/core_resetn]
+  create_bd_cell -type ip -vlnv xilinx.com:ip:proc_sys_reset:* mem_reset
+  connect_bd_net [get_bd_pins cips/pl2_ref_clk] [get_bd_pins mem_reset/slowest_sync_clk] [get_bd_pins accelerator/aclk]
+  connect_bd_net [get_bd_pins cips/pl0_resetn] [get_bd_pins mem_reset/ext_reset_in]
+  connect_bd_net [get_bd_pins mem_reset/peripheral_aresetn] [get_bd_pins accelerator/mem_resetn]
+
+  # Preserve AMR's PF1 test GPIO. Decode a second 4 KiB window in user BAR2.
+  current_bd_instance /PF1
+  set_property CONFIG.NUM_MI 2 [get_bd_cells smartconnect_pf1]
+  create_bd_intf_pin -mode Master -vlnv xilinx.com:interface:aximm_rtl:1.0 M_CTL
+  connect_bd_intf_net [get_bd_intf_pins smartconnect_pf1/M01_AXI] [get_bd_intf_pins M_CTL]
+  current_bd_instance /
+  connect_bd_intf_net [get_bd_intf_pins PF1/M_CTL] [get_bd_intf_pins accelerator/S_CTL]
+  assign_bd_address -offset [expr {0x20200000000 + $BAR_OFFSET}] -range 4K \
+    -target_address_space [get_bd_addr_spaces cips/CPM_PCIE_NOC_1] \
+    [get_bd_addr_segs accelerator/S_CTL/*]
+
+  # Four consecutive pseudo-channels per NMU, two per HBM controller.
+  set noc [get_bd_cells axi_noc_cips]
+  set_property -dict [list CONFIG.NUM_HBM_BLI $NCH CONFIG.NUM_CLKS 10] $noc
+  set ports {}
+  for {set ch 0} {$ch < $NCH} {incr ch} {
+    set axi [format HBM%02d_AXI $ch]
+    set master [format accelerator/M%02d_AXI $ch]
+    lappend ports $axi
+    set connections {}
+    for {set pc 0} {$pc < 4} {incr pc} {
+      set ctrl [expr {2*$ch + $pc/2}]
+      set port [expr {2*($pc%2)}]
+      lappend connections HBM${ctrl}_PORT${port} {read_bw {1000} write_bw {100} read_avg_burst {16} write_avg_burst {8} initial_boot {false}}
+    }
+    connect_bd_intf_net [get_bd_intf_pins $master] [get_bd_intf_pins $noc/$axi]
+    set_property -dict [list CONFIG.DATA_WIDTH 256 CONFIG.CONNECTIONS $connections] \
+      [get_bd_intf_pins $noc/$axi]
+  }
+  set_property CONFIG.ASSOCIATED_BUSIF [join $ports :] [get_bd_pins $noc/aclk9]
+  connect_bd_net [get_bd_pins cips/pl2_ref_clk] [get_bd_pins $noc/aclk9]
+  assign_bd_address
+  validate_bd_design
+  for {set ch 0} {$ch < $NCH} {incr ch} {
+    set axi [format HBM%02d_AXI $ch]
+    set master [format accelerator/M%02d_AXI $ch]
+    for {set pc 0} {$pc < 4} {incr pc} {
+      set ctrl [expr {2*$ch + $pc/2}]
+      set half [expr {$pc%2}]
+      assign_bd_address -offset [expr {$HBM_BASE + (($ch*4 + $pc) << 30)}] -range 1G \
+        -target_address_space [get_bd_addr_spaces $master] [get_bd_addr_segs $noc/$axi/HBM${ctrl}_PC${half}]
+    }
+  }
+  validate_bd_design
+  foreach {pin mhz} [list clk $CORE_MHZ aclk $AXI_MHZ] {
+    set hz [get_property CONFIG.FREQ_HZ [get_bd_pins accelerator/$pin]]
+    if {abs($hz - 1e6*$mhz) > 1000} {error "$pin is $hz Hz, target specifies $mhz MHz"}
+  }
+  save_bd_design
+  set bd [get_files $proj_name.bd]
+  add_files -norecurse [make_wrapper -files $bd -top]
+  set_property top ${proj_name}_wrapper [current_fileset]
+  update_compile_order -fileset sources_1
+  foreach {path ref} {
+    bcu1525/constraints/otpu_hbm_ch.tcl otpu_hbm_cs
+    bcu1525/constraints/otpu_mxu_stage.tcl otpu_mxu_stage
+    v80/constraints/posted_count.tcl otpu_v80_sys
+  } {
+    set f $root/boards/$path
+    add_files -fileset constrs_1 -norecurse $f
+    set_property -dict [list SCOPED_TO_REF $ref PROCESSING_ORDER LATE USED_IN_SYNTHESIS false] [get_files $f]
+  }
+  set_property STEPS.OPT_DESIGN.TCL.PRE $root/boards/v80/vivado/check_cdc.tcl [get_runs impl_1]
+  set_property strategy Performance_Auto_3 [get_runs impl_1]
+  set f [open $marker w]
+  puts $f $bd_digest
+  close $f
+}
+if {$stage eq "bd"} {exit}
+proc finish {run jobs step} {
+  if {[get_property NEEDS_REFRESH [get_runs $run]]} {reset_run $run}
+  if {[get_property PROGRESS [get_runs $run]] ne "100%"} {
+    launch_runs $run -to_step $step -jobs $jobs
+    wait_on_run $run
+  }
+  if {[get_property PROGRESS [get_runs $run]] ne "100%" ||
+      ![string match {*Complete!*} [get_property STATUS [get_runs $run]]]} {
+    error "$run: [get_property STATUS [get_runs $run]]"
+  }
+}
+finish synth_1 $jobs synth_design
+file mkdir $out/reports
+open_run synth_1
+report_utilization -hierarchical -file $out/reports/synth_utilization.rpt
+if {$stage eq "synth"} {exit}
+close_design
+finish impl_1 $jobs write_device_image
+open_run impl_1
+report_timing_summary -report_unconstrained -file $out/reports/timing.rpt
+report_route_status -file $out/reports/route.rpt
+report_drc -file $out/reports/drc.rpt
+report_utilization -hierarchical -file $out/reports/utilization.rpt
+report_cdc -file $out/reports/cdc.rpt
+report_bus_skew -file $out/reports/bus_skew.rpt
+if {[llength [get_drc_violations -quiet -filter {SEVERITY == Error}]]} {error "implementation DRC errors"}
+set unrouted [get_nets -quiet -hier -filter {ROUTE_STATUS == UNROUTED || ROUTE_STATUS == PARTIAL || ROUTE_STATUS == CONFLICTS}]
+if {[llength $unrouted]} {error "[llength $unrouted] nets are incompletely routed"}
+foreach delay {max min} {
+  set path [get_timing_paths -delay_type $delay -max_paths 1]
+  if {$path eq "" || [get_property SLACK $path] < 0} {error "$delay timing did not close"}
+}

@@ -1,0 +1,12 @@
+# A scoped Tcl constraint can emit a warning and still let opt_design run.
+# Count the bridges, lane RAMs and posted-count buses that actually matched.
+if {[info exists ::otpu::fail] && [llength $::otpu::fail]} {error [join $::otpu::fail "\n"]}
+foreach name {otpu_hbm_ch v80_count} {
+  if {![info exists ::otpu::ok($name)] || $::otpu::ok($name) != 8} {
+    error "$name: expected crossings for eight HBM channels"
+  }
+}
+set stages [get_cells -quiet -hier -filter {ORIG_REF_NAME == otpu_mxu_stage || REF_NAME == otpu_mxu_stage}]
+if {![llength $stages] || ![info exists ::otpu_mxu_stage_ok] || $::otpu_mxu_stage_ok != [llength $stages]} {
+  error "expected constrained crossings for all [llength $stages] MXU posted-beat stages"
+}
