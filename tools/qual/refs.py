@@ -224,9 +224,15 @@ def _chat(tok, text: str) -> list:
     without a template gets the plain text."""
     if not tok.chat_template:
         return list(tok(text)["input_ids"])
+    from unittest.mock import patch
+    from transformers.utils import chat_template_utils
+
     msgs = [{"role": "user", "content": text}]
-    ids = tok.apply_chat_template(msgs, add_generation_prompt=True, enable_thinking=False,
-                                  tokenize=True, strftime_now=lambda fmt: DATE.strftime(fmt))
+    # Transformers supplies strftime_now in its Jinja environment. Template kwargs are data.
+    with patch.object(chat_template_utils, "datetime", wraps=datetime.datetime) as clock:
+        clock.now.return_value = datetime.datetime.combine(DATE, datetime.time())
+        ids = tok.apply_chat_template(msgs, add_generation_prompt=True, enable_thinking=False,
+                                      tokenize=True)
     return list(ids["input_ids"] if hasattr(ids, "keys") else ids)
 
 

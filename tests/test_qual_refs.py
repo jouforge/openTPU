@@ -81,6 +81,18 @@ def test_parse_run():
         refs.parse_run("lfm2:int8:-:long,xl")
 
 
+def test_chat_template_uses_reference_date():
+    tf = pytest.importorskip("transformers")
+    from tokenizers import Tokenizer, models, pre_tokenizers
+
+    vocab = {"[UNK]": 0, refs.DATE.isoformat(): 1, "hello": 2}
+    raw = Tokenizer(models.WordLevel(vocab, unk_token="[UNK]"))
+    raw.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    tok = tf.PreTrainedTokenizerFast(tokenizer_object=raw, unk_token="[UNK]",
+                                     chat_template="{{ strftime_now('%Y-%m-%d') }} {{ messages[0].content }}")
+    assert refs._chat(tok, "hello") == [1, 2]
+
+
 def test_the_xl_prompt_ends_in_its_bucket():
     """The xl prompt (XL_TOKENS at most) reaches bucket XL_BUCKET (Phi-4-mini's 12-row looped
     tiles from bucket 6, docs/tiled_prefill.md 13) and NTOK tokens' decode stays in it, within
