@@ -262,6 +262,23 @@ def test_the_card_check_compares_every_logits_vector(fake, capsys):
         capsys.readouterr().out
 
 
+def test_card_timing_with_token_by_token_prefill(fake, capsys, monkeypatch):
+    def prefill(self, ids, chunk):
+        assert chunk == 1
+        self.pos = len(ids)
+        self.stats.extend({"cycles": 3e6} for _ in ids)
+        return self._at(ids[-1])
+
+    monkeypatch.setattr(refs, "token_by_token", lambda eng: True)
+    monkeypatch.setattr(FakeEngine, "prefill", prefill)
+    _, cfg = fake
+    assert refs.one("cfg", "m", "int8", "-", 8) == 0
+    assert refs.card(cfg, "m", "int8", "-", 8, resident=True) == 0
+    out = capsys.readouterr().out
+    assert "21 tokens in 21 runs, 3.00 Mcycles/token; 7 one-token runs" in out
+    assert "21 .. 27, 1.00 Mcycles/token" in out
+
+
 def test_a_check_that_does_not_test_what_it_says_fails(fake, capsys, monkeypatch):
     kp, cfg = fake
     refs.one("cfg", "m", "int8", "-", 32)

@@ -286,13 +286,14 @@ def token_by_token(eng) -> bool:
                                           and not s.mtp)
 
 
-def greedy(eng, ids, n: int, loop: bool = False) -> tuple[list, list]:
-    """n greedy tokens after the prompt, past EOS (no stop ids), and the digests of the logits
-    each was picked from: the prefill's last row's, then each step's; with loop (the decode
-    loop on the card, Engine.generate_card) only the prefill's (the loop's stay on the
-    device)."""
+def greedy(eng, ids, n: int, loop: bool = False, *, prefill_stats: list | None = None) -> tuple[list, list]:
+    """Greedy tokens past EOS and the logits digests. The card loop keeps its decode
+    logits on the device and returns only the prefill digest. When requested, save
+    the statistics through the end of the prompt."""
     import numpy as np
     lg = eng.prefill(ids, **({"chunk": 1} if token_by_token(eng) else {}))
+    if prefill_stats is not None:
+        prefill_stats.extend(eng.stats)
     toks, digs = [int(np.argmax(lg))], [digest(lg)]
     if loop:
         return toks + [int(t) for t in eng.generate_card(toks[0], n - 1, stop_ids=[])], digs
@@ -590,11 +591,11 @@ def card(cfgf: Path, model, wf, hf, n, resident: bool, loop: bool = False,
         dev.backend.close()
         return 1
     t0 = time.time()
-    got, digs = greedy(dev, ids, n, loop)
+    pre = []
+    got, digs = greedy(dev, ids, n, loop, prefill_stats=pre)
     dt = time.time() - t0
-    pre = [s for s in dev.stats if "rows" in s]
-    pre_cyc = sum(s["cycles"] for s in pre) / max(1, sum(s["rows"] for s in pre))
-    one_ = [s["cycles"] for s in dev.stats if "rows" not in s]
+    pre_cyc = sum(s["cycles"] for s in pre) / max(1, len(ids))
+    one_ = [s["cycles"] for s in dev.stats[len(pre):]]
     if loop:                            # a run per bucket reached: cycles per token
         one_ = [sum(one_) / max(1, len(got) - 1)] * (len(got) - 1)
     dev._drain()
