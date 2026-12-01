@@ -46,6 +46,12 @@ and polled PF1 with `mode=0x41:1:1` (bus 0x41, function 1, polling). Match
 the bus to the current enumeration when configuring this parameter. See
 [AMD's CPM5 tandem boot driver documentation](https://xilinx.github.io/dma_ip_drivers/master/QDMA/linux-kernel/html/tandem_boot_support.html).
 
+Install the tested module under `/lib/modules/$(uname -r)/` and run
+`depmod -a` for that kernel. On boot, udev matches PF1's PCI alias and loads
+`qdma-pf`. The qfpga0 installation uses `/etc/modprobe.d/qdma-v80-mm.conf`
+for the polling parameter. Install a matching module when changing kernels.
+The queue allocation and start commands below apply on each boot.
+
 The management PF and user PF share a slot. Identify them after each boot,
 as the PCI bus number can change. On a host with one V80, the following
 commands select its user PF and verify that the management PF belongs to the
