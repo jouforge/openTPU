@@ -145,12 +145,12 @@ close_design
 proc seed_amr_noc {v80_python v80_tool v80_reference v80_bd_reference v80_out v80_project} {
   # link_design consumes this BD-scoped solution along with the synthesized IP.
   # Use the implemented AMR's routes, including those to shared HBM ports.
-  exec $v80_python $v80_tool seed $v80_reference $v80_bd_reference $v80_out/amr_seed.ncr
+  exec $v80_python -I $v80_tool seed $v80_reference $v80_bd_reference $v80_out/amr_seed.ncr
   set_param noc.enableCompilerHiEffort true
   open_bd_design [get_files v80_base.bd]
   read_noc_solution $v80_out/amr_seed.ncr
   write_noc_solution -force $v80_out/amr_locked.ncr
-  puts [exec $v80_python $v80_tool verify $v80_reference $v80_out/amr_locked.ncr]
+  puts [exec $v80_python -I $v80_tool verify $v80_reference $v80_out/amr_locked.ncr]
   file copy -force $v80_out/amr_locked.ncr $v80_project/v80_base.gen/sources_1/bd/v80_base/nsln/v80_base.ncr
 }
 if {$amr_project ne "" && ([get_property PROGRESS [get_runs impl_1]] ne "100%" ||
@@ -185,7 +185,7 @@ write_hw_platform -force -fixed $xsa
 validate_hw_platform -verbose $xsa
 if {$amr_project ne ""} {
   set v80_impl [get_property DIRECTORY [get_runs impl_1]]
-  puts [exec $v80_python $v80_noc_tool verify $v80_ref_ncr $v80_impl/v80_base_wrapper.ncr]
+  puts [exec $v80_python -I $v80_noc_tool verify $v80_ref_ncr $v80_impl/v80_base_wrapper.ncr]
   close_design
   pr_verify -initial $v80_ref_run/v80_base_wrapper_routed.dcp -additional $v80_impl/v80_base_wrapper_routed.dcp \
       -file $out/reports/amr_compatibility.rpt
