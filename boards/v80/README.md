@@ -30,6 +30,22 @@ The Versal flow produces separate boot and PL PDIs. The live-load image is
 
 ## Bring-up
 
+On qfpga0 the normal QDMA 2025.2 probe stopped at CPM5 indirect command
+`0x18f` (clear streaming prefetch context for queue 3). For the AMR MM path,
+build the PF module from AMD's driver with `10ee:50b5` in its PF PCI ID table.
+The tested driver commit is `a918c51`. From its `QDMA/linux-kernel` directory:
+
+```sh
+make driver MODULE=pf TANDEM_BOOT_SUPPORTED=1
+make -C apps/dma-ctl dma-ctl EXTRA_FLAGS=-DTANDEM_BOOT_SUPPORTED
+```
+
+The staged initialization clears the MM contexts at probe. The openTPU host
+uses MM queues throughout. The tested boot used the first QDMA PF as master
+and polled PF1 with `mode=0x41:1:1` (bus 0x41, function 1, polling). Match
+the bus to the current enumeration when configuring this parameter. See
+[AMD's CPM5 tandem boot driver documentation](https://xilinx.github.io/dma_ip_drivers/master/QDMA/linux-kernel/html/tandem_boot_support.html).
+
 The management PF and user PF share a slot. Identify them after each boot,
 as the PCI bus number can change. On a host with one V80, the following
 commands select its user PF and verify that the management PF belongs to the
