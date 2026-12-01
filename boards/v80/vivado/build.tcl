@@ -163,9 +163,15 @@ report_timing_summary -report_unconstrained -file $out/reports/timing.rpt
 report_route_status -file $out/reports/route.rpt
 report_drc -file $out/reports/drc.rpt
 report_utilization -hierarchical -file $out/reports/utilization.rpt
-report_cdc -details -name v80_cdc -file $out/reports/cdc.rpt
+report_cdc -details -file $out/reports/cdc.rpt
 report_bus_skew -file $out/reports/bus_skew.rpt
-if {[llength [get_cdc_violations -quiet -name v80_cdc -filter {SEVERITY == Critical && IS_WAIVED == 0}]]} {
+# Named CDC result objects are only available in the GUI. The batch report's
+# rule summary counts unwaived findings and lists waived endpoints separately.
+set cdc_file [open $out/reports/cdc.rpt r]
+set cdc_report [read $cdc_file]
+close $cdc_file
+if {![regexp -line {^CDC Report[[:blank:]]*$} $cdc_report]} {error "missing CDC report summary"}
+if {[regexp -line {^[[:blank:]]*CDC-[0-9]+[[:blank:]]+Critical[[:blank:]]+[1-9][0-9]*[[:blank:]]} $cdc_report]} {
   error "critical clock-domain crossings in $out/reports/cdc.rpt"
 }
 set skew_file [open $out/reports/bus_skew.rpt r]
