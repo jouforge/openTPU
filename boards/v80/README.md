@@ -131,9 +131,19 @@ otpu-selftest --dev "$OTPU_DEV" --model qwen3
 ```
 
 The repository's qualification tool records and compares a digest of every
-logits vector. For the large-model runs, put each original checkpoint under
-`models/`, use the configuration read back from this card, and run eight
-steps with the same weights and head format in the two backends.
+logits vector. Use these revisions of the publishers' original checkpoints.
+Under `models/<checkpoint>/`, keep the tokenizer, configuration, weight index
+and all root-level safetensors shards named by that index. Verify each shard's
+SHA-256 against the publisher's LFS metadata before running it on the card.
+
+| Checkpoint | Official revision | Weight shards |
+| --- | --- | ---: |
+| Qwen3.6-35B-A3B | [Qwen at `345d467b117d`](https://huggingface.co/Qwen/Qwen3.6-35B-A3B/tree/345d467b117d1fd5eda9b879a5988de9ae5f47a7) | 26 |
+| Qwen3.8-27B | [Qwen at `37561816e66b`](https://huggingface.co/Qwen/Qwen3.8-27B/tree/37561816e66b5b9153b1b64c10968c18c1e6f4a0) | 18 |
+| gpt-oss-20b | [OpenAI at `6cee5e81ee83`](https://huggingface.co/openai/gpt-oss-20b/tree/6cee5e81ee83917806bbde320786a8fb61efebee) | 3 |
+
+Use the configuration read back from this card and run eight steps with the
+same weights and head format in the two backends.
 
 ```sh
 mkdir -p build/v80-qual
