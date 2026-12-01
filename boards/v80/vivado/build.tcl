@@ -1,6 +1,7 @@
 # Build in a separate directory, using the board files and IP from AMD's AMR design.
 set root [file normalize [file join [file dirname [info script]] ../../..]]
-lassign $argv out amr stage jobs
+lassign $argv out amr stage jobs amr_project v80_python
+if {$v80_python eq ""} {set v80_python python3}
 set out [file normalize $out]
 set amr [file normalize $amr]
 source $out/target.tcl
@@ -8,6 +9,14 @@ set proj_name v80_base
 set proj_dir $out/project
 set marker $out/.bd_ready
 set bd_inputs [list [info script] $amr/scripts/config_bd.tcl $out/target.tcl $out/otpu_v80_ports.v]
+if {$amr_project ne ""} {
+  set amr_project [file normalize $amr_project]
+  set v80_ref_bd $amr_project/v80_base.gen/sources_1/bd/v80_base/nsln/v80_base.ncr
+  set v80_ref_run $amr_project/v80_base.runs/impl_1
+  set v80_ref_ncr $v80_ref_run/v80_base_wrapper.ncr
+  set v80_noc_tool $root/boards/v80/scripts/amr_noc.py
+  lappend bd_inputs $v80_ref_bd $v80_ref_ncr $v80_noc_tool
+}
 set bd_digest [exec sha256sum {*}$bd_inputs]
 if {[file exists $proj_dir/$proj_name.xpr]} {
   if {![file exists $marker]} {error "incomplete project in $out; select a fresh OUT"}
@@ -107,6 +116,10 @@ if {![file exists $marker]} {
   }
   set_property STEPS.OPT_DESIGN.TCL.PRE $root/boards/v80/vivado/check_cdc.tcl [get_runs impl_1]
   set_property strategy Performance_Auto_3 [get_runs impl_1]
+  if {$amr_project ne ""} {
+    set_property STEPS.INIT_DESIGN.TCL.PRE $root/boards/v80/vivado/noc_effort.tcl [get_runs impl_1]
+    set_property STEPS.PLACE_DESIGN.ARGS.NO_NOC_OPT true [get_runs impl_1]
+  }
   set f [open $marker w]
   puts $f $bd_digest
   close $f
@@ -129,6 +142,21 @@ open_run synth_1
 report_utilization -hierarchical -file $out/reports/synth_utilization.rpt
 if {$stage eq "synth"} {exit}
 close_design
+proc seed_amr_noc {v80_python v80_tool v80_reference v80_bd_reference v80_out v80_project} {
+  # link_design consumes this BD-scoped solution along with the synthesized IP.
+  # Use the implemented AMR's routes, including those to shared HBM ports.
+  exec $v80_python $v80_tool seed $v80_reference $v80_bd_reference $v80_out/amr_seed.ncr
+  set_param noc.enableCompilerHiEffort true
+  open_bd_design [get_files v80_base.bd]
+  read_noc_solution $v80_out/amr_seed.ncr
+  write_noc_solution -force $v80_out/amr_locked.ncr
+  puts [exec $v80_python $v80_tool verify $v80_reference $v80_out/amr_locked.ncr]
+  file copy -force $v80_out/amr_locked.ncr $v80_project/v80_base.gen/sources_1/bd/v80_base/nsln/v80_base.ncr
+}
+if {$amr_project ne "" && ([get_property PROGRESS [get_runs impl_1]] ne "100%" ||
+    [get_property NEEDS_REFRESH [get_runs impl_1]])} {
+  seed_amr_noc $v80_python $v80_noc_tool $v80_ref_ncr $v80_ref_bd $out $proj_dir
+}
 finish impl_1 $jobs write_device_image
 open_run impl_1
 report_timing_summary -report_unconstrained -file $out/reports/timing.rpt
@@ -148,3 +176,10 @@ foreach delay {max min} {
 set xsa $proj_dir/$proj_name.xsa
 write_hw_platform -force -fixed $xsa
 validate_hw_platform -verbose $xsa
+if {$amr_project ne ""} {
+  set v80_impl [get_property DIRECTORY [get_runs impl_1]]
+  puts [exec $v80_python $v80_noc_tool verify $v80_ref_ncr $v80_impl/v80_base_wrapper.ncr]
+  close_design
+  pr_verify -initial $v80_ref_run/v80_base_wrapper_routed.dcp -additional $v80_impl/v80_base_wrapper_routed.dcp \
+      -file $out/reports/amr_compatibility.rpt
+}
