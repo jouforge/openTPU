@@ -163,8 +163,15 @@ report_timing_summary -report_unconstrained -file $out/reports/timing.rpt
 report_route_status -file $out/reports/route.rpt
 report_drc -file $out/reports/drc.rpt
 report_utilization -hierarchical -file $out/reports/utilization.rpt
-report_cdc -file $out/reports/cdc.rpt
+report_cdc -details -name v80_cdc -file $out/reports/cdc.rpt
 report_bus_skew -file $out/reports/bus_skew.rpt
+if {[llength [get_cdc_violations -quiet -name v80_cdc -filter {SEVERITY == Critical && IS_WAIVED == 0}]]} {
+  error "critical clock-domain crossings in $out/reports/cdc.rpt"
+}
+set skew_file [open $out/reports/bus_skew.rpt r]
+set skew_failed [regexp -line {^Slack \(VIOLATED\)} [read $skew_file]]
+close $skew_file
+if {$skew_failed} {error "bus skew violations in $out/reports/bus_skew.rpt"}
 if {[llength [get_drc_violations -quiet -filter {SEVERITY == Error}]]} {error "implementation DRC errors"}
 if {![report_route_status -boolean_check ROUTED_FULLY] ||
     [report_route_status -boolean_check ERRORS_IN_ROUTES]} {error "incomplete routing or routing errors"}

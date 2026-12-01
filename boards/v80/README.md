@@ -35,7 +35,8 @@ When `$AMR/project` has the implemented reference design, the build reuses
 its physical NoC routes and destination IDs, compares every reference route
 after implementation, and runs the following check. Set `AMR_PROJECT` to the
 original Vivado project directory if it was built elsewhere. A build from
-the AMD sources alone produces a matched boot and PL pair.
+the AMD sources alone produces a matched boot and PL pair. To request that
+flow explicitly, use a fresh `OUT` with `AMR_PROJECT=`.
 
 ```tcl
 pr_verify -initial $amr_routed_dcp -additional $opentpu_routed_dcp

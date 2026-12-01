@@ -30,12 +30,11 @@ for {set j 0} {$j < 8} {incr j} {
   incr ::otpu::ok(v80_count)
 }
 
-# AMR releases the memory reset on aclk. Its steady ready level feeds the
-# board's two-flop calibration synchronizers. Bound the path into stage one
-# to a core period, as on the other openTPU boards. Stage two stays timed.
-set v80_cal [get_cells -quiet {u_board/cal_s1_reg*}]
+# AMR releases the memory reset on aclk. Bound its shared two-flop ready
+# synchronizer's first stage to one core period. Stage two stays timed.
+set v80_cal [get_cells -quiet cal_s1_reg]
 set v80_core_clk [get_clocks -quiet -of_objects [get_pins -quiet -of_objects $v80_cal -filter {REF_PIN_NAME == C}]]
-if {[llength $v80_cal] && [llength $v80_mem_clk] == 1 && [llength $v80_core_clk] == 1} {
+if {[llength $v80_cal] == 1 && [llength $v80_mem_clk] == 1 && [llength $v80_core_clk] == 1} {
   set_max_delay -datapath_only -from $v80_mem_clk -to $v80_cal [get_property PERIOD $v80_core_clk]
   incr ::otpu::ok(v80_cal)
 } else {
