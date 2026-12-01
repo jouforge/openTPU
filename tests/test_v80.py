@@ -8,7 +8,6 @@ from boards.v80.scripts.prepare import prepare
 from opentpu import rtlsim
 from opentpu import target as T
 from opentpu.host.board import BoardBackend, SimTransport
-from test_bcuwg_board import _tiny
 
 
 class V80Simulation(SimTransport):
@@ -27,6 +26,8 @@ class V80Simulation(SimTransport):
 
 @pytest.mark.parametrize(("model", "fmt"), [("qwen3", "int8"), ("qwen35", "fp4")])
 def test_v80_board_model(have_verilator, model, fmt):
+    from test_bcuwg_board import _tiny
+    from opentpu.host.boardmacro import build_id
     from opentpu.llm.qwen3 import Engine
 
     weights, spec = _tiny(model)
@@ -35,11 +36,16 @@ def test_v80_board_model(have_verilator, model, fmt):
     ref = Engine(spec, weights, cap=256, cfg=cfg, wformat=fmt)
     board = Engine(spec, weights, cap=256, cfg=cfg, wformat=fmt,
                    backend=lambda c, m: BoardBackend(c, m, transport=transport))
-    assert board.backend.info["cfg"]["platform"] == T.load("v80").platform_id
+    info = board.backend.info
+    assert info["cfg"]["platform"] == T.load("v80").platform_id
+    assert info["cfg"]["DRAM_BYTES"] == 32 << 30
+    assert info["cfg"]["channels"] == 8 and info["cfg"]["beat_bytes"] == 128
+    assert info["core_khz"] == 100_000 and info["build_id"] == build_id()
     for token in (11, 222, 333):
         expected = ref.step(token).view(np.uint32)
         actual = board.step(token).view(np.uint32)
         np.testing.assert_array_equal(actual, expected)
+        assert board.stats[-1]["instructions"] == ref.stats[-1]["instructions"]
 
 
 def test_qdma_bar_and_channel_addresses(tmp_path, monkeypatch):

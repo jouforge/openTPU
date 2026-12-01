@@ -30,25 +30,41 @@ The Versal flow produces separate boot and PL PDIs. The live-load image is
 
 ## Bring-up
 
-The management PF and the user PF share a card. Use `ami_tool overview` and
-`dma-ctl dev list` to identify both functions on the intended card. For the
-qfpga0 card their BDFs are `41:00.0` and `0000:41:00.1`. Its queue device
-prefix is `qdma41001`. With the board available for programming, a compatible
-AMR boot image present and a timing-closed build, load the PL image using AMI.
+The management PF and user PF share a slot. Identify them after each boot,
+as the PCI bus number can change. On a host with one V80, the following
+commands select its user PF and verify that the management PF belongs to the
+same card. For a host with multiple cards, set `pf1` to the desired BDF from
+`lspci -Dnn -d 10ee:50b5`. Both drivers must be bound before proceeding.
 
 ```sh
-sudo ami_tool pdi_program -d 41:00.0 -i "$PL_PDI"
+ami_tool overview
+dma-ctl dev list
+pf1=$(lspci -D -d 10ee:50b5 | awk 'NR == 1 {id=$1} END {if (NR == 1) print id}')
+test -n "$pf1" && test "${pf1##*.}" = 1 || exit 1
+pf0=${pf1%.*}.0
+sys=/sys/bus/pci/devices
+test "$(cat "$sys/$pf0/vendor")/$(cat "$sys/$pf0/device")" = 0x10ee/0x50b4 || exit 1
+test "$(basename "$(readlink "$sys/$pf0/driver")")" = ami || exit 1
+test "$(basename "$(readlink "$sys/$pf1/driver")")" = qdma-pf || exit 1
+qdma=$(dma-ctl dev list | awk -v bdf="$pf1" '$2 == bdf {print $1}')
+test -n "$qdma" || exit 1
 ```
 
-Use the installed QDMA driver's `dma-ctl`. Inspect the current queue allocation.
+With the board available, a compatible AMR boot image present and a
+timing-closed build, load the PL image using AMI. Inspect the queue allocation.
 For an unused user PF with `qmax` zero and an unallocated queue zero, provision
-one bidirectional memory-mapped queue as follows. An already started queue can
-be used directly.
+one bidirectional memory-mapped queue. An already started queue can be used directly.
+The QDMA PF module must match `50b5`. Leave `master_pf` at the driver's
+default on this single-QDMA-PF card so its first QDMA function initializes the
+queues. PF0 belongs to AMI. AMD describes the driver ID, queue operations
+and DMA file comparison in the [AVED QDMA guide](https://xilinx.github.io/AVED/latest/AVED%2BQDMA.html).
 
 ```sh
-echo 1 | sudo tee /sys/bus/pci/devices/0000:41:00.1/qdma/qmax
-sudo dma-ctl qdma41001 q add idx 0 mode mm dir bi
-sudo dma-ctl qdma41001 q start idx 0 dir bi
+sudo ami_tool pdi_program -d "${pf0#*:}" -i "$PL_PDI"
+cat "$sys/$pf1/qdma/qmax"
+echo 1 | sudo tee "$sys/$pf1/qdma/qmax"
+sudo dma-ctl "$qdma" q add idx 0 mode mm dir bi
+sudo dma-ctl "$qdma" q start idx 0 dir bi
 ```
 
 The test process needs access to PF1's `resource2` and the QDMA queue device.
@@ -57,10 +73,26 @@ writes to HBM, so run it with exclusive use of the card. The model stage reads
 the Qwen3-0.6B checkpoint in `models/Qwen3-0.6B`.
 
 ```sh
-export OTPU_DEV=qdma:0000:41:00.1 OTPU_TARGET=v80
+export OTPU_DEV="qdma:$pf1" OTPU_TARGET=v80
 otpu-smi --dev "$OTPU_DEV"
 otpu-diag --dev "$OTPU_DEV" --only mem --mem full
 otpu-selftest --dev "$OTPU_DEV" --model qwen3
+```
+
+The repository's qualification tool records and compares a digest of every
+logits vector. For the large-model runs, put each original checkpoint under
+`models/`, use the configuration read back from this card, and run eight
+steps with the same weights and head format in the two backends.
+
+```sh
+mkdir -p build/v80-qual
+export REFCACHE="$PWD/build/v80-qual/refs"
+cfg=build/v80-qual/device.pkl
+python tools/qual/refs.py cfg "$cfg"
+for model in qwen36-35b qwen38-27b gpt-oss-20b; do
+  python tools/qual/refs.py one "$cfg" "$model" fp4 int8 8 &&
+    python tools/qual/refs.py card "$cfg" "$model" fp4 int8 8 --resident || exit 1
+done
 ```
 
 ## Board simulation

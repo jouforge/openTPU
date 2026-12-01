@@ -138,8 +138,8 @@ report_utilization -hierarchical -file $out/reports/utilization.rpt
 report_cdc -file $out/reports/cdc.rpt
 report_bus_skew -file $out/reports/bus_skew.rpt
 if {[llength [get_drc_violations -quiet -filter {SEVERITY == Error}]]} {error "implementation DRC errors"}
-set unrouted [get_nets -quiet -hier -filter {ROUTE_STATUS == UNROUTED || ROUTE_STATUS == PARTIAL || ROUTE_STATUS == CONFLICTS}]
-if {[llength $unrouted]} {error "[llength $unrouted] nets are incompletely routed"}
+if {![report_route_status -boolean_check ROUTED_FULLY] ||
+    [report_route_status -boolean_check ERRORS_IN_ROUTES]} {error "incomplete routing or routing errors"}
 foreach delay {max min} {
   set path [get_timing_paths -delay_type $delay -max_paths 1]
   if {$path eq "" || [get_property SLACK $path] < 0} {error "$delay timing did not close"}
