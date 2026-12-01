@@ -74,6 +74,7 @@ board = "v80"
 core_mhz = 100.0
 mem = "hbm2e"
 mem_ctrl = "noc"
+mem_peak_gbps = 820.0           # both HBM2e stacks, decimal GB/s
 channels_per_slice = 8
 channel_bytes = 4294967296
 beat_bytes = 128
