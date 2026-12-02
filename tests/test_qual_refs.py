@@ -275,6 +275,14 @@ def test_the_card_check_compares_every_logits_vector(fake, capsys):
         capsys.readouterr().out
 
 
+@pytest.mark.parametrize(("steps", "minimum", "result"), [(8, 125.0, 0), (8, 125.0001, 1), (1, 1.0, 1)])
+def test_card_decode_target_uses_unrounded_rate_after_prefill(fake, steps, minimum, result):
+    _, cfg = fake
+    refs.one("cfg", "m", "int8", "-", steps)
+    assert refs.card(cfg, "m", "int8", "-", steps, resident=True,
+                     min_decode_tok_s=minimum) == result
+
+
 def test_card_timing_with_token_by_token_prefill(fake, capsys, monkeypatch):
     def prefill(self, ids, chunk):
         assert chunk == 1

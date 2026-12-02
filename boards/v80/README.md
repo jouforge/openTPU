@@ -150,15 +150,24 @@ mkdir -p build/v80-qual
 export REFCACHE="$PWD/build/v80-qual/refs"
 cfg=build/v80-qual/device.pkl
 python tools/qual/refs.py cfg "$cfg"
-for model in qwen36-35b qwen38-27b gpt-oss-20b; do
-  python tools/qual/refs.py one "$cfg" "$model" fp4 int8 8 &&
-    python tools/qual/refs.py card "$cfg" "$model" fp4 int8 8 --resident || exit 1
-done
+status=0
+while read -r model rate; do
+  (python tools/qual/refs.py one "$cfg" "$model" fp4 int8 8 &&
+   python tools/qual/refs.py card "$cfg" "$model" fp4 int8 8 --resident \
+     --min-decode-tok-s "$rate") || status=1
+done <<'MODELS'
+qwen36-35b 34.7
+qwen38-27b 4.77
+gpt-oss-20b 26.9
+MODELS
+test "$status" -eq 0
 ```
 
-Use the reported device tokens/s for the seven steps after prefill. Check each
-model against the BCU1525 rates in [the V80 acceptance targets](../../docs/v80.md#goal-and-measurement).
-The register clock and total device cycles in the same line reproduce the rate.
+The correctness check and the comparison against each BCU1525 rate are printed
+separately. Either failure returns a nonzero exit status. The register clock
+and total device cycles reproduce the rate over the seven steps after prefill.
+The GPT-OSS rate is an estimate from the BCU report. See
+[the V80 acceptance targets](../../docs/v80.md#goal-and-measurement).
 
 ## Board simulation
 
