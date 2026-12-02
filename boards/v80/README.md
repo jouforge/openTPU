@@ -163,7 +163,8 @@ status=0
 while read -r model rate; do
   (python tools/qual/refs.py one "$cfg" "$model" fp4 int8 8 &&
    python tools/qual/refs.py card "$cfg" "$model" fp4 int8 8 --resident \
-     --min-decode-tok-s "$rate") || status=1
+     --min-decode-tok-s "$rate" &&
+   python tools/qual/refs.py card "$cfg" "$model" fp4 int8 8 --card-loop) || status=1
 done <<'MODELS'
 qwen36-35b 34.7
 qwen38-27b 4.77
@@ -175,8 +176,9 @@ test "$status" -eq 0
 The correctness check and the comparison against each BCU1525 rate are printed
 separately. Either failure returns a nonzero exit status. The register clock
 and total device cycles reproduce the rate over the seven steps after prefill.
-The GPT-OSS rate is an estimate from the BCU report. See
-[the V80 acceptance targets](../../docs/v80.md#goal-and-measurement).
+The on-card loop checks the eight token IDs and the prefill logits with greedy
+selection on the device. The GPT-OSS rate is an estimate from the BCU report.
+See the [measured V80 and BCU1525 rates](../../docs/v80.md#real-weight-results-on-qfpga0).
 
 To check the ISA reference independently against the publisher's BF16 model,
 run Transformers on the same prompt and compare its greedy choice at all eight
