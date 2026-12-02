@@ -142,6 +142,11 @@ SHA-256 against the publisher's LFS metadata before running it on the card.
 | Qwen3.8-27B | [Qwen at `37561816e66b`](https://huggingface.co/Qwen/Qwen3.8-27B/tree/37561816e66b5b9153b1b64c10968c18c1e6f4a0) | 18 |
 | gpt-oss-20b | [OpenAI at `6cee5e81ee83`](https://huggingface.co/openai/gpt-oss-20b/tree/6cee5e81ee83917806bbde320786a8fb61efebee) | 3 |
 
+Qwen also publishes both checkpoints on ModelScope. On qfpga0's qualification
+run, the remaining Qwen shards came from the publisher's ModelScope repositories.
+All 44 shard sizes and SHA-256 digests matched the Hugging Face revisions above.
+See [Qwen's official download instructions](https://github.com/QwenLM/Qwen3.8/blob/main/README.md).
+
 Use the configuration read back from this card and run eight steps with the
 same weights and head format in the two backends.
 
