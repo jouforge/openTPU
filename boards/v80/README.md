@@ -174,6 +174,16 @@ and total device cycles reproduce the rate over the seven steps after prefill.
 The GPT-OSS rate is an estimate from the BCU report. See
 [the V80 acceptance targets](../../docs/v80.md#goal-and-measurement).
 
+To check the ISA reference independently against the publisher's BF16 model,
+run Transformers on the same prompt and compare its greedy choice at all eight
+positions. The checkpoint must still be present when looking up the reference.
+
+```sh
+model=qwen38-27b
+ref=$(python tools/qual/refs.py key "$cfg" "$model" fp4 int8 8 | sed -n '1p')
+python tools/qual/hf_ref.py "$model" --tokens 8 --ref "$ref"
+```
+
 To measure the posted weight-read path separately on the same card, use
 the board performance tool. It checks the matrix result against the ISA simulator.
 
