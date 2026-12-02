@@ -101,5 +101,24 @@ def test_qdma_bar_and_channel_addresses(tmp_path, monkeypatch):
                 assert f.read(64) == (data + channel).tobytes()
             np.testing.assert_array_equal(transport.mem_read(channel, pl["channel_bytes"] - 64, 64),
                                           data + channel)
+        # The QDMA driver allocates one contiguous scatterlist per system call.
+        writes, reads = [], []
+        pwrite, readinto = os.pwrite, host._readinto
+
+        def write(fd, buf, off):
+            writes.append(len(buf))
+            return pwrite(fd, buf, off)
+
+        def read(fd, buf, off):
+            reads.append(len(buf))
+            return readinto(fd, buf, off)
+
+        monkeypatch.setattr(os, "pwrite", write)
+        monkeypatch.setattr(host, "_readinto", read)
+        block = 256 << 10
+        data = np.random.default_rng(80).integers(0, 256, 2 * block + 64, dtype=np.uint8)
+        transport.mem_write(1, 64, data)
+        np.testing.assert_array_equal(transport.mem_read(1, 64, len(data)), data)
+        assert reads == writes == [block, block, 64]
     finally:
         transport.close()

@@ -353,6 +353,7 @@ class XdmaTransport:
     ecc = True                  # the card's DRAM needs Board.scrub after configuration
     threaded = True             # Board may run the DMA calls in a worker thread (Board.write/read)
     streams = True              # DMA while the accelerator runs (BoardBackend streamed logits)
+    dma_chunk = DMA_CHUNK       # maximum bytes in one driver read or write
     run_h2c = RUN_H2C           # Board.write's bytes per call and channel during a run
     # BoardBackend.host's sleep between polls that found nothing: none, the hook's read of the
     # card (a DMA call, ~30 us) paces the loop, so the card's request is seen ~45 us after its
@@ -412,7 +413,7 @@ class XdmaTransport:
     def _stage(self, n: int, card: int) -> np.ndarray:
         """A slice of the persistent staging buffer, placed for `card` (see DMA_PLACE)."""
         if getattr(self, "_stage_buf", None) is None:
-            self._stage_buf = np.frombuffer(mmap.mmap(-1, DMA_CHUNK + 8192), np.uint8)
+            self._stage_buf = np.frombuffer(mmap.mmap(-1, self.dma_chunk + 8192), np.uint8)
         p = (card + DMA_PLACE) % 4096
         return self._stage_buf[p:p + n]
 
@@ -435,7 +436,7 @@ class XdmaTransport:
             a, off = buf, o0
         base, pos = self.bases[ch] + off, 0
         while pos < len(a):
-            k = min(DMA_CHUNK, len(a) - pos)
+            k = min(self.dma_chunk, len(a) - pos)
             src = a[pos:pos + k]
             with self._dma:                         # never during a card->host call
                 if not _write_ok(_addr(src), base + pos):   # bounce: 0.77 -> 1.7 GB/s
@@ -460,7 +461,7 @@ class XdmaTransport:
         direct = n < 64 << 10 or _read_ok(_addr(buf), base)
         pos = 0
         while pos < n:
-            want = min(DMA_CHUNK, n - pos)
+            want = min(self.dma_chunk, n - pos)
             with self._dma:                         # never during a host->card call
                 if direct:
                     k = _readinto(self.c2h, mv[pos:pos + want], base + pos)
@@ -533,6 +534,9 @@ class QdmaTransport(XdmaTransport):
     """AMR PF1 BAR2 for control, bidirectional MM queue zero for HBM."""
     ecc = False
     want_target = "v80"
+    # The PF driver kmallocs a single scatterlist for all the user pages in a
+    # call. Keep it within one 4 KiB allocation, including an unaligned page.
+    dma_chunk = 256 << 10
 
     def __init__(self, dev: str, dma: bool = True):
         from opentpu.target import load
