@@ -69,7 +69,6 @@ if {![file exists $marker]} {
   set_property -dict [list CONFIG.NUM_MI 2 CONFIG.NUM_CLKS 2] [get_bd_cells smartconnect_pf1]
   create_bd_intf_pin -mode Master -vlnv xilinx.com:interface:aximm_rtl:1.0 M_CTL
   create_bd_pin -dir I -type clk ctl_aclk
-  set_property CONFIG.ASSOCIATED_BUSIF M_CTL [get_bd_pins ctl_aclk]
   connect_bd_net [get_bd_pins ctl_aclk] [get_bd_pins smartconnect_pf1/aclk1]
   connect_bd_intf_net [get_bd_intf_pins smartconnect_pf1/M01_AXI] [get_bd_intf_pins M_CTL]
   current_bd_instance /
@@ -116,6 +115,8 @@ if {![file exists $marker]} {
     set hz [get_property CONFIG.FREQ_HZ [get_bd_pins accelerator/$pin]]
     if {abs($hz - 1e6*$mhz) > 1000} {error "$pin is $hz Hz, target specifies $mhz MHz"}
   }
+  set ctl_hz [get_property CONFIG.FREQ_HZ [get_bd_intf_pins PF1/smartconnect_pf1/M01_AXI]]
+  if {abs($ctl_hz - 1e6*$CORE_MHZ) > 1000} {error "PF1 register master is $ctl_hz Hz"}
   save_bd_design
   set bd [get_files $proj_name.bd]
   add_files -norecurse [make_wrapper -files $bd -top]
