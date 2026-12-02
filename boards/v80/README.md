@@ -81,6 +81,10 @@ Install the tested module under `/lib/modules/$(uname -r)/` and run
 for the polling parameter. Install a matching module when changing kernels.
 The queue allocation and start commands below apply on each boot.
 
+The QDMA transport splits large HBM transfers into 256 KiB requests. The PF
+driver allocates one contiguous scatterlist for the user pages in each request.
+At 256 KiB the table fits within one 4 KiB page even for an unaligned buffer.
+
 The management PF and user PF share a slot. Identify them after each boot,
 as the PCI bus number can change. On a host with one V80, the following
 commands select its user PF and verify that the management PF belongs to the
