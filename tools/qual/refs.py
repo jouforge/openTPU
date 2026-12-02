@@ -558,8 +558,6 @@ def compare(toks: list, digs: list, want, tok=None) -> str | None:
 
 def card(cfgf: Path, model, wf, hf, n, resident: bool, loop: bool = False,
          prompt_runs: bool = False, long: bool = False, xl: bool = False) -> int:
-    import numpy as np
-
     from opentpu.host.board import BoardBackend, open_transport
     from opentpu.llm.qwen3 import Engine
     resident = resident or loop or prompt_runs
@@ -601,9 +599,18 @@ def card(cfgf: Path, model, wf, hf, n, resident: bool, loop: bool = False,
     got, digs = greedy(dev, ids, n, loop, prefill_stats=pre)
     dt = time.time() - t0
     pre_cyc = sum(s["cycles"] for s in pre) / max(1, len(ids))
-    one_ = [s["cycles"] for s in dev.stats[len(pre):]]
-    if loop:                            # a run per bucket reached: cycles per token
-        one_ = [sum(one_) / max(1, len(got) - 1)] * (len(got) - 1)
+    runs = dev.stats[len(pre):]
+    cycles = sum(int(s["cycles"]) for s in runs)
+    steps = len(got) - 1                # the first output comes from prefill
+    khz = dev.backend.info["core_khz"]
+    decode = "no post-prefill decode steps"
+    if steps:
+        count = f"{steps} tokens on the card loop" if loop else f"{len(runs)} one-token runs"
+        decode = (f"{count} at positions {len(ids)} .. {len(ids) + steps - 1}, "
+                  f"{cycles / steps / 1e6:.2f} Mcycles/token")
+        if cycles and khz:
+            decode += (f", {cycles} device cycles at {khz} kHz, "
+                       f"{steps * khz * 1000 / cycles:.2f} device tokens/s")
     dev._drain()
     dev.backend.close()
     why = wait_ref(kp)
@@ -615,9 +622,7 @@ def card(cfgf: Path, model, wf, hf, n, resident: bool, loop: bool = False,
           + (f"{bad}; " if bad else f"{len(got)} tokens and the logits of "
              f"{'the prefill' if loop else f'all {len(digs)}'} bit-exact; ")
           + f"{tok.decode(got[:12], skip_special_tokens=True)!r}...; prompt of {len(ids)} "
-          f"tokens in {len(pre)} runs, {pre_cyc / 1e6:.2f} Mcycles/token; {len(one_)} "
-          f"{'tokens on the card loop' if loop else 'one-token runs'} at positions "
-          f"{len(ids)} .. {len(ids) + n - 2}, {np.mean(one_) / 1e6:.2f} Mcycles/token; "
+          f"tokens in {len(pre)} runs, {pre_cyc / 1e6:.2f} Mcycles/token; {decode}; "
           f"{dt:.1f} s wall")
     return 1 if bad else 0
 

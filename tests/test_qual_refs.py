@@ -191,7 +191,7 @@ class FakeEngine:
         self.resident = resident and self.engaged
         self.can_generate = self.resident
         self.stats, self.pos = [], 0
-        self.backend = SimpleNamespace(close=lambda: None)
+        self.backend = SimpleNamespace(close=lambda: None, info={"core_khz": 125_000})
 
     def _at(self, tok):
         lg = _logits(self.pos, tok)
@@ -262,8 +262,9 @@ def test_the_card_check_compares_every_logits_vector(fake, capsys):
     refs.one("cfg", "m", "int8", "-", 32)
     capsys.readouterr()
     assert refs.card(cfg, "m", "int8", "-", 32, resident=True) == 0
-    assert "[PASS] model m int8/- resident: 32 tokens and the logits of all 32 bit-exact" \
-        in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "[PASS] model m int8/- resident: 32 tokens and the logits of all 32 bit-exact" in out
+    assert "31000000 device cycles at 125000 kHz, 125.00 device tokens/s" in out
     FakeEngine.off = {30: 1}                    # one ulp of one logit: the tokens stay
     assert refs.card(cfg, "m", "int8", "-", 32, resident=False) == 1
     out = capsys.readouterr().out

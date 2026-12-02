@@ -156,6 +156,10 @@ for model in qwen36-35b qwen38-27b gpt-oss-20b; do
 done
 ```
 
+Use the reported device tokens/s for the seven steps after prefill. Check each
+model against the BCU1525 rates in [the V80 acceptance targets](../../docs/v80.md#goal-and-measurement).
+The register clock and total device cycles in the same line reproduce the rate.
+
 ## Board simulation
 
 Run on the build host with Verilator, a C++ compiler, pytest, NumPy, CPU PyTorch
