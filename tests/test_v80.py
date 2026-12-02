@@ -40,7 +40,8 @@ def test_v80_board_model(have_verilator, model, fmt):
     assert info["cfg"]["platform"] == T.load("v80").platform_id
     assert info["cfg"]["DRAM_BYTES"] == 32 << 30
     assert info["cfg"]["channels"] == 8 and info["cfg"]["beat_bytes"] == 128
-    assert info["core_khz"] == 100_000 and info["build_id"] == build_id()
+    assert info["core_khz"] == round(1000 * T.load("v80").platform["core_mhz"])
+    assert info["build_id"] == build_id()
     for token in (11, 222, 333):
         expected = ref.step(token).view(np.uint32)
         actual = board.step(token).view(np.uint32)

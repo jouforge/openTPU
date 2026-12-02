@@ -45,15 +45,19 @@ if {![file exists $marker]} {
     add_files -norecurse $out/otpu_v80_config.vh
   }
   create_bd_cell -type module -reference otpu_v80_ports accelerator
-  connect_bd_net [get_bd_pins cips/pl0_ref_clk] [get_bd_pins accelerator/clk]
-  connect_bd_net [get_bd_pins proc_sys_reset_0/peripheral_aresetn] [get_bd_pins accelerator/core_resetn]
-  # PL2 also clocks AMR logic in the boot segment. Generate the accelerator's
-  # faster HBM clock in the reloadable PL, using that existing reference.
+  # Generate both accelerator clocks in the reloadable PL from AMR's PL2.
+  # The PF1 management interconnect retains its original PL0 clock.
   set mem_clock [create_bd_cell -type ip -vlnv xilinx.com:ip:clk_wizard:* mem_clock]
   set_property -dict [list CONFIG.PRIM_SOURCE No_buffer \
-    CONFIG.CLKOUT_REQUESTED_OUT_FREQUENCY "$AXI_MHZ,100,100,100,100,100,100" \
+    CONFIG.CLKOUT_USED {true,true,false,false,false,false,false} \
+    CONFIG.CLKOUT_REQUESTED_OUT_FREQUENCY "$AXI_MHZ,$CORE_MHZ,100,100,100,100,100" \
     CONFIG.USE_LOCKED true] $mem_clock
   connect_bd_net [get_bd_pins cips/pl2_ref_clk] [get_bd_pins mem_clock/clk_in1]
+  create_bd_cell -type ip -vlnv xilinx.com:ip:proc_sys_reset:* core_reset
+  connect_bd_net [get_bd_pins mem_clock/clk_out2] [get_bd_pins core_reset/slowest_sync_clk] [get_bd_pins accelerator/clk]
+  connect_bd_net [get_bd_pins mem_clock/locked] [get_bd_pins core_reset/dcm_locked]
+  connect_bd_net [get_bd_pins cips/pl0_resetn] [get_bd_pins core_reset/ext_reset_in]
+  connect_bd_net [get_bd_pins core_reset/peripheral_aresetn] [get_bd_pins accelerator/core_resetn]
   create_bd_cell -type ip -vlnv xilinx.com:ip:proc_sys_reset:* mem_reset
   connect_bd_net [get_bd_pins mem_clock/clk_out1] [get_bd_pins mem_reset/slowest_sync_clk] [get_bd_pins accelerator/aclk]
   connect_bd_net [get_bd_pins mem_clock/locked] [get_bd_pins mem_reset/dcm_locked]
@@ -66,7 +70,14 @@ if {![file exists $marker]} {
   create_bd_intf_pin -mode Master -vlnv xilinx.com:interface:aximm_rtl:1.0 M_CTL
   connect_bd_intf_net [get_bd_intf_pins smartconnect_pf1/M01_AXI] [get_bd_intf_pins M_CTL]
   current_bd_instance /
-  connect_bd_intf_net [get_bd_intf_pins PF1/M_CTL] [get_bd_intf_pins accelerator/S_CTL]
+  set ctl_cdc [create_bd_cell -type ip -vlnv xilinx.com:ip:axi_clock_converter:* ctl_cdc]
+  set_property -dict [list CONFIG.PROTOCOL AXI4LITE CONFIG.ACLK_ASYNC 1] $ctl_cdc
+  connect_bd_intf_net [get_bd_intf_pins PF1/M_CTL] [get_bd_intf_pins ctl_cdc/S_AXI]
+  connect_bd_intf_net [get_bd_intf_pins ctl_cdc/M_AXI] [get_bd_intf_pins accelerator/S_CTL]
+  connect_bd_net [get_bd_pins cips/pl0_ref_clk] [get_bd_pins ctl_cdc/s_axi_aclk]
+  connect_bd_net [get_bd_pins proc_sys_reset_0/peripheral_aresetn] [get_bd_pins ctl_cdc/s_axi_aresetn]
+  connect_bd_net [get_bd_pins mem_clock/clk_out2] [get_bd_pins ctl_cdc/m_axi_aclk]
+  connect_bd_net [get_bd_pins core_reset/peripheral_aresetn] [get_bd_pins ctl_cdc/m_axi_aresetn]
   assign_bd_address -offset [expr {0x20200000000 + $BAR_OFFSET}] -range 4K \
     -target_address_space [get_bd_addr_spaces cips/CPM_PCIE_NOC_1] \
     [get_bd_addr_segs accelerator/S_CTL/*]

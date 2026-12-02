@@ -1,4 +1,5 @@
-// Alveo V80 user logic. PL0 clocks the control port. All HBM AXI ports share aclk.
+// Alveo V80 user logic. The PF1 clock converter delivers registers on the
+// accelerator clock. All HBM AXI ports share aclk.
 // Each bridge issues ordered 32-byte INCR bursts to its 4 GiB window. Its
 // posted weight reads land directly in the slice's chunk FIFO on aclk.
 `ifndef OTPU_V80_NCH

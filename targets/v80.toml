@@ -38,7 +38,7 @@ TMEM_NSB = 2
 TMEM_RPL = true
 TMEM_TDP = true
 TMEM_GST = true
-TMEM_PMP = 0                    # single-clock TMEM on the AMR 100 MHz PL clock
+TMEM_PMP = 0                    # single-clock TMEM on the accelerator clock
 RPB = 0
 WPB = 1
 WIN = 32
@@ -71,7 +71,7 @@ vendor = "xilinx"
 
 [platform]
 board = "v80"
-core_mhz = 100.0
+core_mhz = 156.25
 mem = "hbm2e"
 mem_ctrl = "noc"
 mem_peak_gbps = 820.0           # both HBM2e stacks, decimal GB/s
