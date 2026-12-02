@@ -50,7 +50,7 @@ if {![file exists $marker]} {
   # PL2 also clocks AMR logic in the boot segment. Generate the accelerator's
   # faster HBM clock in the reloadable PL, using that existing reference.
   set mem_clock [create_bd_cell -type ip -vlnv xilinx.com:ip:clk_wizard:* mem_clock]
-  set_property -dict [list CONFIG.PRIM_SOURCE No_buffer CONFIG.PRIM_IN_FREQ 250 \
+  set_property -dict [list CONFIG.PRIM_SOURCE No_buffer \
     CONFIG.CLKOUT_REQUESTED_OUT_FREQUENCY "$AXI_MHZ,100,100,100,100,100,100" \
     CONFIG.USE_LOCKED true] $mem_clock
   connect_bd_net [get_bd_pins cips/pl2_ref_clk] [get_bd_pins mem_clock/clk_in1]
