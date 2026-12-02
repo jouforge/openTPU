@@ -169,6 +169,14 @@ and total device cycles reproduce the rate over the seven steps after prefill.
 The GPT-OSS rate is an estimate from the BCU report. See
 [the V80 acceptance targets](../../docs/v80.md#goal-and-measurement).
 
+To measure the posted weight-read path separately on the same card, use
+the board performance tool. It checks the matrix result against the ISA simulator.
+
+```sh
+python tools/board_perf.py wstream --target v80 --dev "$OTPU_DEV" \
+  --points 'wstream=fp4:8 fp4:32 fp4:128' --json build/v80-qual/wstream.json
+```
+
 ## Board simulation
 
 Run on the build host with Verilator, a C++ compiler, pytest, NumPy, CPU PyTorch
