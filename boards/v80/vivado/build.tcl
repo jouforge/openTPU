@@ -66,18 +66,15 @@ if {![file exists $marker]} {
 
   # Preserve AMR's PF1 test GPIO. Decode a second 4 KiB window in user BAR2.
   current_bd_instance /PF1
-  set_property CONFIG.NUM_MI 2 [get_bd_cells smartconnect_pf1]
+  set_property -dict [list CONFIG.NUM_MI 2 CONFIG.NUM_CLKS 2] [get_bd_cells smartconnect_pf1]
   create_bd_intf_pin -mode Master -vlnv xilinx.com:interface:aximm_rtl:1.0 M_CTL
+  create_bd_pin -dir I -type clk ctl_aclk
+  set_property CONFIG.ASSOCIATED_BUSIF M_CTL [get_bd_pins ctl_aclk]
+  connect_bd_net [get_bd_pins ctl_aclk] [get_bd_pins smartconnect_pf1/aclk1]
   connect_bd_intf_net [get_bd_intf_pins smartconnect_pf1/M01_AXI] [get_bd_intf_pins M_CTL]
   current_bd_instance /
-  set ctl_cdc [create_bd_cell -type ip -vlnv xilinx.com:ip:axi_clock_converter:* ctl_cdc]
-  set_property -dict [list CONFIG.PROTOCOL AXI4LITE CONFIG.ACLK_ASYNC 1] $ctl_cdc
-  connect_bd_intf_net [get_bd_intf_pins PF1/M_CTL] [get_bd_intf_pins ctl_cdc/S_AXI]
-  connect_bd_intf_net [get_bd_intf_pins ctl_cdc/M_AXI] [get_bd_intf_pins accelerator/S_CTL]
-  connect_bd_net [get_bd_pins cips/pl0_ref_clk] [get_bd_pins ctl_cdc/s_axi_aclk]
-  connect_bd_net [get_bd_pins proc_sys_reset_0/peripheral_aresetn] [get_bd_pins ctl_cdc/s_axi_aresetn]
-  connect_bd_net [get_bd_pins mem_clock/clk_out2] [get_bd_pins ctl_cdc/m_axi_aclk]
-  connect_bd_net [get_bd_pins core_reset/peripheral_aresetn] [get_bd_pins ctl_cdc/m_axi_aresetn]
+  connect_bd_net [get_bd_pins mem_clock/clk_out2] [get_bd_pins PF1/ctl_aclk]
+  connect_bd_intf_net [get_bd_intf_pins PF1/M_CTL] [get_bd_intf_pins accelerator/S_CTL]
   assign_bd_address -offset [expr {0x20200000000 + $BAR_OFFSET}] -range 4K \
     -target_address_space [get_bd_addr_spaces cips/CPM_PCIE_NOC_1] \
     [get_bd_addr_segs accelerator/S_CTL/*]
