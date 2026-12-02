@@ -47,8 +47,16 @@ if {![file exists $marker]} {
   create_bd_cell -type module -reference otpu_v80_ports accelerator
   connect_bd_net [get_bd_pins cips/pl0_ref_clk] [get_bd_pins accelerator/clk]
   connect_bd_net [get_bd_pins proc_sys_reset_0/peripheral_aresetn] [get_bd_pins accelerator/core_resetn]
+  # PL2 also clocks AMR logic in the boot segment. Generate the accelerator's
+  # faster HBM clock in the reloadable PL, using that existing reference.
+  set mem_clock [create_bd_cell -type ip -vlnv xilinx.com:ip:clk_wizard:* mem_clock]
+  set_property -dict [list CONFIG.PRIM_SOURCE No_buffer CONFIG.PRIM_IN_FREQ 250 \
+    CONFIG.CLKOUT_REQUESTED_OUT_FREQUENCY "$AXI_MHZ,100,100,100,100,100,100" \
+    CONFIG.USE_LOCKED true] $mem_clock
+  connect_bd_net [get_bd_pins cips/pl2_ref_clk] [get_bd_pins mem_clock/clk_in1]
   create_bd_cell -type ip -vlnv xilinx.com:ip:proc_sys_reset:* mem_reset
-  connect_bd_net [get_bd_pins cips/pl2_ref_clk] [get_bd_pins mem_reset/slowest_sync_clk] [get_bd_pins accelerator/aclk]
+  connect_bd_net [get_bd_pins mem_clock/clk_out1] [get_bd_pins mem_reset/slowest_sync_clk] [get_bd_pins accelerator/aclk]
+  connect_bd_net [get_bd_pins mem_clock/locked] [get_bd_pins mem_reset/dcm_locked]
   connect_bd_net [get_bd_pins cips/pl0_resetn] [get_bd_pins mem_reset/ext_reset_in]
   connect_bd_net [get_bd_pins mem_reset/peripheral_aresetn] [get_bd_pins accelerator/mem_resetn]
 
@@ -82,7 +90,7 @@ if {![file exists $marker]} {
       [get_bd_intf_pins $noc/$axi]
   }
   set_property CONFIG.ASSOCIATED_BUSIF [join $ports :] [get_bd_pins $noc/aclk9]
-  connect_bd_net [get_bd_pins cips/pl2_ref_clk] [get_bd_pins $noc/aclk9]
+  connect_bd_net [get_bd_pins mem_clock/clk_out1] [get_bd_pins $noc/aclk9]
   assign_bd_address
   validate_bd_design
   for {set ch 0} {$ch < $NCH} {incr ch} {

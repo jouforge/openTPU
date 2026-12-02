@@ -83,4 +83,4 @@ pcie_gen = 5
 pcie_lanes = 8
 hbm_base = 0x4000000000
 bar2_offset = 0x40000
-axi_mhz = 250
+axi_mhz = 312.5                  # eight 256-bit NoC masters, 80 GB/s aggregate

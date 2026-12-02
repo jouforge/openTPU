@@ -82,6 +82,7 @@ def prepare(out):
         boardmacro.board_defines(params) +
         f"`define OTPU_V80_NCH {nch}\n`define OTPU_V80_CAW {32 - (cb.bit_length() - 1)}\n"
         f"`define OTPU_V80_CORE_KHZ {round(1000 * p['core_mhz'])}\n"
+        f"`define OTPU_V80_AXI_KHZ {round(1000 * p['axi_mhz'])}\n"
         f"`define OTPU_V80_HBM_BASE 48'h{p['hbm_base']:012x}\n")
     write_generated(out / "otpu_v80_ports.v", module_ref(nch))
     write_generated(out / "target.tcl",
