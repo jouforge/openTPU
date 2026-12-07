@@ -2435,6 +2435,7 @@ def sim_config(spec, cap: int, base=None, rows: int | None = None, lookup: bool 
     layout. Low-precision runs use the int8 image size where it fits the card's DRAM.
     A larger element format or an int8 image over the card's capacity uses the requested
     layer and head formats."""
+    from opentpu import waits as W
     from opentpu.isasim import board_config
     from opentpu.llm.qwen3 import PREFILL_ROWS, has_lookup
     base = base or board_config()
@@ -2450,7 +2451,7 @@ def sim_config(spec, cap: int, base=None, rows: int | None = None, lookup: bool 
     if probe is None:
         probe = spec.image(big, cap, 1, rows or PREFILL_ROWS, wformat=wformat,
                            head_format=head_format, **kw)
-    need = -(-probe.nbytes // 4096) * 4096 + 4 * base.IMEM_WORDS
+    need = -(-probe.nbytes // 4096) * 4096 + W.area(base.IMEM_WORDS, base.SEQ_WC)
     return replace(base, DRAM_BYTES=1 << max(22, (need - 1).bit_length()))
 
 

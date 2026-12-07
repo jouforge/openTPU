@@ -529,6 +529,18 @@ def test_sim_config_sizes_wide_weights(layers, head):
     assert sim_config(spec, 256, base).DRAM_BYTES < image.nbytes <= cfg.DRAM_BYTES
 
 
+def test_sim_config_reserves_wait_entries_after_fp16_weights():
+    from opentpu import target as T
+    from opentpu.host.board import sim_config
+    from opentpu.llm.qwen3 import Spec
+
+    spec = Spec(hidden=256, layers=2, n_q=4, n_kv=2, head_dim=128, ffn=512, vocab=1000)
+    base = T.config("v80")
+    # With this image the program words fit below 4 MiB. Its wait entries cross the boundary.
+    assert sim_config(spec, 256, replace(base, SEQ_WC=False), wformat="fp16").DRAM_BYTES == 4 << 20
+    assert sim_config(spec, 256, base, wformat="fp16").DRAM_BYTES == 8 << 20
+
+
 def test_sim_config_is_never_over_the_cards_dram():
     """At AW 36 (bcu1525-wg) the int8 image is sized where it fits the card's DRAM, else the
     run's formats are, as at 4 GiB at AW 32: the DRAM was 2^AW's to size, so the 35B-A3B's
