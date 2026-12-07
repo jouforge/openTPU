@@ -1211,18 +1211,20 @@ def test_bcu1525_target_matches_its_rtl_defaults():
 
 
 def test_tech_families_define_the_same_cells():
-    """rtl/tech/<family>/ files define the same modules with the same ports and parameters."""
+    """Every technology cell has the same interface as its generic model."""
     def iface(path: Path) -> dict:
         txt = re.sub(r"//.*", "", path.read_text())
         mods = {}
-        for m in re.finditer(r"module\s+(\w+)\s*#\((.*?)\)\s*\((.*?)\);", txt, re.S):
-            norm = lambda s: re.sub(r"\s+", " ", s).strip()
+        for m in re.finditer(r"module\s+(\w+)\s*(?:#\((.*?)\)\s*)?\((.*?)\);", txt, re.S):
+            norm = lambda s: re.sub(r"\s+", " ", s or "").strip()
             mods[m.group(1)] = (norm(m.group(2)), norm(m.group(3)))
         return mods
     ref = iface(ROOT / "rtl/tech/generic/otpu_tech_dsp.sv")
-    assert set(ref) == {"otpu_pe", "otpu_mxce", "otpu_ppe"}
-    for fam in ("xilinx7", "xilinxus", "xilinxversal"):
-        assert iface(ROOT / f"rtl/tech/{fam}/otpu_tech_dsp.sv") == ref, fam
+    scalar = ("otpu_pe", "otpu_mxce", "otpu_ppe")
+    assert set(ref) == {*scalar, "otpu_dot3", "otpu_fp_mac"}
+    for fam in ("xilinx7", "xilinxus"):
+        assert iface(ROOT / f"rtl/tech/{fam}/otpu_tech_dsp.sv") == {m: ref[m] for m in scalar}, fam
+    assert iface(ROOT / "rtl/tech/xilinxversal/otpu_tech_dsp.sv") == ref
 
 
 # the DRAM's handshakes and read data that otpu_slice's units, loader and arbiters see only through
