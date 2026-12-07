@@ -54,8 +54,17 @@ module otpu_mxf
   wire [15:0] lane = four && grouped ? row_n >> 1 : row_n;
   wire last_j = int'(j) + 1 == MCOLS || int'(r0) + int'(j) + 1 >= int'(m);
   wire last_n = n + 16'd1 == c.w4[15:0];
-  wire [31:0] out_addr = c.w3 + (32'(r0) + 32'(j)) * 32'(c.w6[15:0]) + 32'(n);
-  wire [31:0] max_addr = c.w3 + 32'(m) * 32'(c.w6[15:0]) + 32'(r0) + 32'(j);
+  wire [31:0] stride = 32'(c.w6[15:0]);
+  logic [31:0] row_off, max_off, row0, max0, alpha0, old_addr;
+  // Prepare the first addresses while the MAC runs. TMEM takes a registered address
+  // on every read/write cycle, including consecutive granted lanes of an epilogue.
+  always_ff @(posedge clk) begin
+    row_off <= 32'(r0) * stride;
+    max_off <= 32'(m) * stride;
+    row0 <= c.w3 + row_off + 32'(n);
+    max0 <= c.w3 + max_off + 32'(r0);
+    alpha0 <= c.w2 + 32'(r0);
+  end
   logic [AW-1:0] data_base, scale_base, sw_addr, meta_addr, chunk, addr;
   logic [AW-1:0] waddr0, waddr1;
   logic [DL-1:0] offset;
@@ -202,8 +211,6 @@ module otpu_mxf
   end
   assign t_re = state inside {READ_OLD, READ_ALPHA};
   assign t_we = state inside {WRITE, MAX_WRITE};
-  assign t_addr = state == READ_ALPHA ? c.w2 + 32'(r0) + 32'(j)
-                : state == MAX_WRITE ? max_addr : out_addr;
   assign t_data = state == MAX_WRITE ? mx[j] : sum[j];
 
   always_ff @(posedge clk) begin
@@ -285,23 +292,31 @@ module otpu_mxf
                   REDUCE: if (ri == 3'(LAT-1)) state <= SCALE_A;
                           else begin ri <= ri + 1'b1; state <= REDUCE; end
                   SCALE_A: state <= SCALE_W;
-                  SCALE_W: begin j <= '0; state <= acc ? READ_OLD : WRITE; end
-                  default: begin j <= '0; state <= WRITE; end
+                  SCALE_W: begin
+                    j <= '0; old_addr <= row0; t_addr <= row0;
+                    state <= acc ? READ_OLD : WRITE;
+                  end
+                  default: begin j <= '0; t_addr <= row0; state <= WRITE; end
                 endcase
       READ_OLD, READ_ALPHA: if (t_take) begin
         read_alpha <= state == READ_ALPHA;
         state <= t_lost ? READ_WAIT : READ_DATA;
       end
       READ_WAIT: if (!t_lost) state <= READ_DATA;
-      READ_DATA: if (ascale && !read_alpha) state <= READ_ALPHA;
+      READ_DATA: if (ascale && !read_alpha) begin t_addr <= alpha0 + 32'(j); state <= READ_ALPHA; end
                  else if (last_j) begin j <= '0; state <= ACCUM; end
-                 else begin j <= j + 1'b1; state <= READ_OLD; end
+                 else begin
+                   j <= j + 1'b1; old_addr <= old_addr + stride; t_addr <= old_addr + stride;
+                   state <= READ_OLD;
+                 end
       WRITE, MAX_WRITE: if (t_gnt) begin
-        if (!last_j) j <= j + 1'b1;
-        else begin
+        if (!last_j) begin
+          j <= j + 1'b1;
+          t_addr <= t_addr + ((state == MAX_WRITE) ? 32'd1 : stride);
+        end else begin
           j <= '0;
           if (!last_n) begin n <= n + 1'b1; state <= ROW_START; end
-          else if (rmax && state == WRITE) state <= MAX_WRITE;
+          else if (rmax && state == WRITE) begin t_addr <= max0; state <= MAX_WRITE; end
           else if (int'(r0) + MCOLS < int'(m)) begin r0 <= r0 + 8'(MCOLS); n <= '0; state <= ROW_START; end
           else begin done <= 1'b1; state <= IDLE; end
         end
