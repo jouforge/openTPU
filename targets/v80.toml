@@ -23,6 +23,8 @@ DSTEP = true
 DSTEP2 = true
 STREAM = true
 SEQ_WC = true
+QONCE = true
+ACTFMT = true
 OUTER = false
 KT = true
 ST16 = "e6m9"
@@ -30,6 +32,7 @@ ST16 = "e6m9"
 [uarch]
 MXU_IMPL = 2
 MXU_CL = 16
+MXU_DOT3 = true
 MXU_E = 8
 VPU_CL = 2
 ULANES = 8
@@ -48,6 +51,7 @@ IMEM_STYLE = "block"
 MXU_QD = 4
 QUANT_R1 = true
 QUANT_PW = 2
+QUANT_SWW = 4
 TRACE_DEPTH = 16384
 PQ_WIN = 1024
 CHASH = true
@@ -65,7 +69,7 @@ SE_R = 2
 DMA_DEPTH = 512
 
 [tech]
-family = "generic"
+family = "xilinxversal"
 part = "xcv80-lsva4737-2MHP-e-S"
 vendor = "xilinx"
 

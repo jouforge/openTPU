@@ -220,6 +220,7 @@ and ST's `n`, QACT's `w2` and `w3`, GATHER's `w3`).
 | 0x20 | MM | see below |
 | 0x21 | QACT | quantize TMEM rows into ACT RAM |
 | 0x22 | QST | quantize TMEM rows into DRAM bytes |
+| 0x23 | MMF | multiply typed ACT and streamed weights into FP32 TMEM (`Config.ACTFMT`) |
 | 0x30 | VOP | vector op on a TMEM tile |
 | 0x40 | GATHER | all-gather over slices |
 
@@ -464,6 +465,55 @@ without the wait entries has no HL). Flag bit6 `ST` (a machine with QONCE: CAPS2
 `Config.QONCE`; refused without it; not with `HL`): each row's bytes and records also go to DRAM
 ("Quantize once"); `w3` is then the DRAM row base `R[rc] + w3`, the source row stride moves to
 `w6` and `w7` is the DRAM row stride.
+
+### Typed stationary operands and MMF
+
+A target with `ACTFMT` advertises CAPS2 bit 26. QACT takes FP32 TMEM rows, applies
+RSCALE and CSCALE, then encodes the result in the format in `rd`. LDA uses the
+same field to size its payload. A stationary tile passes this format to the compiler
+through `ol.quantize(x, afmt=...)` or `ol.stationary(rows, cols, afmt=...)`.
+
+| QACT / LDA `rd` | Host format | Bytes per element | Row scale |
+| --- | --- | ---: | --- |
+| 0 | int8 | 1 | legacy MX scale and four offsets per block |
+| 1 | fp16 | 2 | 1 |
+| 2 | bf16 | 2 | 1 |
+| 3 | e4m3 | 1 | positive FP32 power of two |
+| 4 | e5m2 | 1 | positive FP32 power of two |
+
+Conversion uses nearest-even rounding. FP8 saturates at 448 (E4M3) or 57344 (E5M2).
+Its scale is the smallest power of two that covers the row maximum, limited to exponents
+−126 through +126. Zero or nonfinite row maxima use unity. Binary16 and bfloat16 follow
+their interchange overflow rules. QACT preserves compact subnormal codes and canonicalizes
+NaNs. The binary32 datapath flushes binary32 subnormals. LO and HL operate on INT8.
+
+A typed QACT ST row starts with the low bytes of its `KB*D` elements in K order.
+A 16-bit row follows with the high bytes of all elements. One eight-byte little-endian
+record per block follows the last plane. Its first word is Sa. Its second word is
+`0x4f540000 | rd` for a floating row, or the four original offset bytes for INT8.
+The row occupies `KB * (D * element_bytes + 8)`. QACT ST and LDA use the same
+64-byte row alignment described below. The host helper `isa.qrow_bytes(kb, D, afmt)`
+returns the payload size before inter-row padding. `actformat.pack_rows` produces
+these bytes from codes and scales for a host-originated LDA, and `actformat.unpack_rows`
+decodes a QACT ST result.
+
+The compiler issues MM for INT8 activations and INT8, INT4, FP4 or NVFP4 weights.
+Every combination containing a floating activation or a binary16, bfloat16 or FP8
+weight issues MMF. The activation format comes from each ACT record. MMF uses the MM
+address and shape fields, and weight format bits 6:4 select INT8, INT4, FP4, NVFP4,
+FP16, BF16, E4M3 or E5M2 in that order. PAIR and SPL belong to MM. Each floating
+weight row has one FP32 Sw word. FP16 and BF16 use unity, FP8 uses the row scaling
+rule above. A group has WG rows for these formats. The host interleaves D-byte chunks
+and applies the target's channel hash as for INT8. Within a weight chunk, 16-bit
+elements are consecutive little-endian values.
+
+MMF expands the activation and weight codes to binary32 and applies the legacy
+per-group factors to any integer-coded operands. It maintains six FP32 partial sums
+per output. Element `i` of the full K range updates slot `i % 6` using separately
+rounded multiply and add. The result is the left-to-right sum of slots 0 through 5,
+multiplied first by Sa and then by Sw. ACC, ASCALE and RMAX act on the FP32 result.
+A mixed-precision program can interleave MM and MMF on the same MXU command queue.
+The VPU and TMEM continue to operate on FP32 words.
 
 ### Quantize once
 

@@ -47,7 +47,7 @@ ROOT = Path(__file__).resolve().parent.parent
 TARGETS = ROOT / "targets"
 DEFAULT = "ypcb-00338"
 KINDS = ("fpga", "asic", "sim")
-FAMILIES = ("generic", "xilinx7", "xilinxus", "asic")
+FAMILIES = ("generic", "xilinx7", "xilinxus", "xilinxversal", "asic")
 # uarch keys every target names (timing only; the RTL's parameters of the same names)
 UARCH_KEYS = ("MXU_IMPL", "MXU_CL", "VPU_CL", "ULANES", "TMEM_IMPL", "RPB", "WPB", "WIN",
               "FIFO_DEPTH", "TRACE_DEPTH", "PQ_WIN", "CHASH")
@@ -71,7 +71,7 @@ UARCH_KEYS = ("MXU_IMPL", "MXU_CL", "VPU_CL", "ULANES", "TMEM_IMPL", "RPB", "WPB
 # the quantizer's row buffer, pass 1 under the next rows' pass 0 (otpu_quant QSTB: 0, absent; 1
 # with 4 x QUANT_SWW = ULANES x QUANT_PW), bit-exact
 UARCH_OPT = ("MXU_E", "QUANT_R1", "QUANT_PW", "SE_R", "MXU_QD", "MXU_RF_ROWS", "DMA_DEPTH",
-             "DMA_LDQ", "IC_LINES", "IC_PF", "VPU_CNS", "MXU_PUMP", "QUANT_SWW", "QUANT_QSTB")
+             "DMA_LDQ", "IC_LINES", "IC_PF", "VPU_CNS", "MXU_PUMP", "MXU_DOT3", "QUANT_SWW", "QUANT_QSTB")
 # with TMEM_IMPL 3 the one copy's knobs (otpu_slice TMEM_<K>, docs/tmem_nocopy.md;
 # vivado/tmem_knobs.tcl's TMEM_X)
 TMEM3_KEYS = ("TMEM_NSB", "TMEM_SBP", "TMEM_SBH", "TMEM_RPL", "TMEM_TDP", "TMEM_GST", "TMEM_PMP",
@@ -121,7 +121,7 @@ URAM_KEYS = ("ACT_UCOLS",)
 ARCH_DEFAULTS = {"WG": 1, "OUTER": True, "DSTEP2": False, "KT": False, "AW": 32, "BHW": 0,
                  "ICACHE": False, "SEXACT": False, "ST16": "", "FSUM": False, "VSIG": False,
                  "VMAC": False, "KVSPLIT": 0, "SPLITQ": False, "ST16S": False, "QHL": False,
-                 "QSTHL": False, "OUTER1": False, "SPLMM": False, "DNCHUNK": 0, "QONCE": False,
+                 "ACTFMT": False, "QSTHL": False, "OUTER1": False, "SPLMM": False, "DNCHUNK": 0, "QONCE": False,
                  "DNMERGE": 0}
 ST16_CODES = {"": 0, "e6m9": 1, "bf16": 2}    # [arch] ST16: otpu_dma ST16 (isa.ST16_CODE)
 AW_MAX = 40                     # DRAM address bits a target may state (Config.AW: 32 .. AW_MAX)
@@ -146,11 +146,12 @@ SIM_LANES_MAX = 16
 # Makefile, create_project.tcl, tools/synth).
 CORE = ["vpu/otpu_fp.sv", "vpu/otpu_fpipe.sv", "top/otpu_pkg.sv", "mem/otpu_tmem.sv",
         "mem/otpu_actram.sv", "seq/otpu_seq.sv", "vpu/otpu_vtree.sv", "dma/otpu_dma.sv",
-        "mxu/otpu_mxu.sv", "vpu/otpu_quant.sv", "vpu/otpu_se_comp.sv", "vpu/otpu_se_tail.sv",
+        "mxu/otpu_mxf.sv", "mxu/otpu_mxu.sv", "vpu/otpu_quant.sv", "vpu/otpu_se_comp.sv", "vpu/otpu_se_tail.sv",
         "vpu/otpu_vpu.sv", "top/otpu_coll.sv", "top/otpu_slice.sv"]
 TECH = {"generic": ["tech/generic/otpu_tech_dsp.sv", "tech/generic/otpu_tech_ram.sv"],
         "xilinx7": ["tech/xilinx7/otpu_tech_dsp.sv", "tech/generic/otpu_tech_ram.sv"],
         "xilinxus": ["tech/xilinxus/otpu_tech_dsp.sv", "tech/generic/otpu_tech_ram.sv"],
+        "xilinxversal": ["tech/xilinxversal/otpu_tech_dsp.sv", "tech/generic/otpu_tech_ram.sv"],
         # the RAMs on SRAM macros: the leaves (otpu_sram_*) come from tools/asic/flow.py
         "asic": ["tech/generic/otpu_tech_dsp.sv", "tech/asic/otpu_tech_ram.sv"]}
 SHELL = ["shell/otpu_ctrl.sv", "shell/otpu_trace.sv", "shell/otpu_board.sv",
@@ -291,6 +292,11 @@ def load(name: str | None = None) -> Target:
     if wg < 1 or wg & (wg - 1) or wg > a["MCOLS"]:
         raise TargetError(f"{path}: WG {wg}: a power of two, at most MCOLS (a group's rows each "
                           f"take a column)")
+    u = raw["uarch"]
+    if u.get("MXU_DOT3") and (wg == 1 or u.get("MXU_PUMP") or u["MXU_IMPL"] != 2):
+        raise TargetError(f"{path}: MXU_DOT3 needs an unpumped, grouped systolic array")
+    if (u.get("MXU_DOT3") or a["ACTFMT"]) and raw["tech"]["family"] not in ("xilinxversal", "generic", "asic"):
+        raise TargetError(f"{path}: this DSP cell family has no three-term dot or FP32 MAC")
     if not 2 <= raw["uarch"].get("MXU_QD", 2) <= 7:
         raise TargetError(f"{path}: MXU_QD {raw['uarch']['MXU_QD']}: 2..7 (otpu_mxu QD)")
     rf = raw["uarch"].get("MXU_RF_ROWS", 0)
@@ -528,6 +534,8 @@ def arch_hash(cfg) -> int:
         d.pop("VMAC", None)
     if not d.get("OUTER1"):
         d.pop("OUTER1", None)
+    if not d.get("ACTFMT"):
+        d.pop("ACTFMT", None)
     if not d.get("QONCE"):
         d.pop("QONCE", None)
     if not d.get("SPLMM"):
@@ -591,6 +599,8 @@ def sim_uarch(t: Target | str | None = None) -> dict:
         d["MXU_RF_ROWS"] = int(u["MXU_RF_ROWS"])
     if u.get("VPU_CNS", 3) != 3:
         d["VPU_CNS"] = int(u["VPU_CNS"])
+    if u.get("MXU_DOT3"):
+        d["MXU_DOT3"] = 1
     if u.get("MXU_PUMP"):
         d["MXU_PUMP"] = 1
     if t.arch["SEQ_WC"]:
@@ -611,6 +621,8 @@ def sim_uarch(t: Target | str | None = None) -> dict:
         d["VPU_MAC"] = 1
     if t.arch["OUTER1"]:                        # otpu_vpu's VOP OUTER decay one
         d["VPU_OUTER1"] = 1
+    if t.arch["ACTFMT"]:
+        d["ACTFMT"] = 1
     if t.arch["QONCE"]:                         # otpu_quant's QACT ST, otpu_dma's LDA
         d["QONCE"] = 1
     if t.arch["SPLMM"]:                         # otpu_mxu's MM SPL
@@ -689,6 +701,7 @@ def rtl_params(t: Target | str | None = None) -> dict:
       | ({"VPU_SIG": 1} if a["VSIG"] else {}) \
       | ({"VPU_MAC": 1} if a["VMAC"] else {}) \
       | ({"VPU_OUTER1": 1} if a["OUTER1"] else {}) \
+      | ({"ACTFMT": 1} if a["ACTFMT"] else {}) \
       | ({"QONCE": 1} if a["QONCE"] else {}) \
       | ({"MXU_SPL": 1} if a["SPLMM"] else {}) \
       | ({"ICACHE": 1} | {k: int(u[k]) for k in ("IC_LINES", "IC_PF") if k in u}
@@ -700,6 +713,7 @@ def rtl_params(t: Target | str | None = None) -> dict:
       | ({"MXU_QD": int(u["MXU_QD"])} if u.get("MXU_QD", 2) != 2 else {}) \
       | ({"MXU_RF_ROWS": int(u["MXU_RF_ROWS"])} if u.get("MXU_RF_ROWS") else {}) \
       | ({"VPU_CNS": int(u["VPU_CNS"])} if u.get("VPU_CNS", 3) != 3 else {}) \
+      | ({"MXU_DOT3": 1} if u.get("MXU_DOT3") else {}) \
       | ({"MXU_PUMP": 1} if u.get("MXU_PUMP") else {})  # (absent: before)
 
 
@@ -787,6 +801,8 @@ def build_config(t: Target | str | None = None, **knobs):
     if knobs.get("OUTER1") is not None:
         a["OUTER1"] = bool(int(knobs["OUTER1"]))
     a["OUTER1"] = a["OUTER1"] and a["VMAC"] and not a["OUTER"]
+    if knobs.get("ACTFMT") is not None:
+        a["ACTFMT"] = bool(int(knobs["ACTFMT"]))
     if knobs.get("QONCE") is not None:
         a["QONCE"] = bool(int(knobs["QONCE"]))
     a["QONCE"] = a["QONCE"] and a["SEQ_WC"]

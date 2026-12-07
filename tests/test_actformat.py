@@ -1,0 +1,149 @@
+"""The typed ACT record is shared by the host, QACT ST, LDA and the MXU."""
+import numpy as np
+import pytest
+
+from opentpu import actformat as A, isa as I, quant as Q, rtlsim
+from opentpu.isasim import Config, Machine
+
+
+def test_typed_spill(have_verilator):
+    cfg = Config(D=32, LANES=8, MCOLS=4, ACT_ROWS=8, SEQ_WC=True, QONCE=True, ACTFMT=True)
+    kb, rows, stride = 3, 3, 256
+    x = np.random.default_rng(80).normal(size=(rows, kb * cfg.D)).astype(np.float32)
+    x[0, :8] = [0, -0., 2**-24, 2**-14, 1.00390625, -2.5, 448, 65504]
+    dram = np.full(cfg.DRAM_BYTES, 0xa5, np.uint8)
+    dram[:x.nbytes] = x.ravel().view(np.uint8)
+    prog = [I.ld(0, 0, x.size)]
+    for f in A.CODES.values():
+        base = 8192 + f * 2048
+        prog.extend([I.qact(0, rows, 0, kb, kb * cfg.D, afmt=f, store=(base, stride)),
+                     I.lda(base, rows, kb, kb, stride, afmt=f)])
+    # A normal negative dot times the smallest positive row scale flushes to -0.
+    w, sc, base = 24576, 24704, 4096
+    dram[w:w+cfg.D] = 0
+    dram[w] = 0xff
+    dram[sc:sc+4] = np.array([2.0**-126], dtype="<f4").view(np.uint8)
+    dram[base:base+4*cfg.D] = np.full(cfg.D, 0.125, dtype="<f4").view(np.uint8)
+    prog.extend([I.ld(base, 512, cfg.D), I.qact(512, 1, 0, 1, cfg.D, afmt="fp16"),
+                 I.mm(w, sc, 1024, 1, 1, cfg.D, 1, 1, 0, 4, afmt="fp16", rsc=True)])
+    prog.append(I.halt())
+    ref = Machine(cfg, [prog], [dram.copy()]).run().slices[0]
+    actual, t, _ = rtlsim.run(cfg, [prog], [dram.copy()],
+                              uarch={"WIN": 16, "SEQ_WC": 1, "QUANT_SWW": 4, "QUANT_PW": 2})
+    np.testing.assert_array_equal(actual[0], ref.dram)
+    assert t[0][1024] == ref.tmem[1024] == 0x80000000
+
+
+def mixed_program(cfg):
+    rows, n, kb, D = cfg.MCOLS + 1, max(3, 2 * cfg.WG + 1), 2, cfg.D
+    rng = np.random.default_rng(58)
+    x = rng.normal(size=(rows, kb * D)).astype(np.float32)
+    weights = rng.normal(size=(n, kb * D)).astype(np.float32)
+    dram = np.zeros(cfg.DRAM_BYTES, np.uint8)
+    dram[:x.nbytes] = x.ravel().view(np.uint8)
+    dst, src, spill, stride = 8192, 32768, 16384, 1024
+    prog = [I.ld(0, 0, x.size)]
+    expect = {}
+    for af in A.CODES:
+        prog.extend([I.qact(0, rows, 0, kb, kb * D, afmt=af, store=(spill, stride)),
+                     I.lda(spill, rows, kb, kb, stride, afmt=af)])
+        for fmt, wf in I.WFORMATS.items():
+            q, sc = Q.quantize_grouped(weights, fmt, cfg.WG, D, at=src if cfg.CHASH else None)
+            sb = src + q.nbytes
+            dram[src:sb] = q.ravel()
+            dram[sb:sb + sc.nbytes] = sc.ravel()
+            prog.append(I.mm(src, sb, dst, n, kb, q.shape[1], n, rows, kb, sc.shape[1],
+                             wf=wf, afmt=af, grp=Q.grp_r(fmt, cfg.WG)))
+            expect[(af, fmt)] = dst
+            dst += n * rows
+            src = (sb + sc.nbytes + 1023) & ~1023
+    return prog + [I.halt()], dram, expect, x @ weights.T
+
+
+@pytest.mark.parametrize("v80", [False, True], ids=["rows", "v80-wg8"])
+def test_mixed_mxu(have_verilator, v80):
+    from opentpu import target as T
+
+    cfg = Config(D=32, MCOLS=4, ACT_ROWS=8, LANES=8, ACTFMT=True, QONCE=True, SEQ_WC=True)
+    ua = {"SEQ_WC": 1, "WIN": 16, "QUANT_SWW": 4, "QUANT_PW": 2}
+    if v80:
+        cfg = T.config("v80", DRAM_BYTES=1 << 22)
+        ua = T.sim_uarch("v80")
+    prog, dram, expect, approximate = mixed_program(cfg)
+    m = Machine(cfg, [prog], [dram.copy()]).run().slices[0]
+    _, actual, _ = rtlsim.run(cfg, [prog], [dram.copy()], uarch=ua, axi=v80, stall=25)
+    for pair, base in expect.items():
+        idx = base + np.arange(approximate.size)
+        ref = m.tmem[idx]
+        err = np.linalg.norm(ref.view(np.float32) - approximate.ravel()) / np.linalg.norm(approximate)
+        assert err < 0.35, (pair, err)
+        np.testing.assert_array_equal(actual[0][idx], ref, err_msg=str(pair))
+
+
+def test_typed_kernel():
+    from opentpu import language as ol, target as T
+    from opentpu.runtime import Input, Output, Weight, compile_kernel, run
+
+    @ol.jit
+    def kernel(x, w, out):
+        a = ol.load(x)
+        st = ol.stationary(a.rows, a.cols, afmt="bf16")
+        ol.quantize_into(st, a, 0)
+        ol.store(out, ol.dot(st, w))
+
+    rng = np.random.default_rng(72)
+    x, w = (rng.normal(size=(3, 128)).astype(np.float32) for _ in range(2))
+    cfg = T.config("v80", DRAM_BYTES=1 << 20)
+    for fmt in ("fp16", "bf16", "e4m3", "e5m2"):
+        comp, images = compile_kernel(kernel, cfg, x=Input(x), w=Weight(w, fmt=fmt), out=Output((3, 3)))
+        assert any(ins.op == I.MMF for ins in comp.programs[0])
+        got = run(comp, images).outputs["out"]
+        assert np.linalg.norm(got - x @ w.T) < 0.12 * np.linalg.norm(x @ w.T)
+
+
+def test_float_epilogue(have_verilator):
+    from opentpu import target as T
+
+    cfg = T.config("v80", DRAM_BYTES=1 << 22)
+    n, m, D, wg = 11, 3, cfg.D, cfg.WG
+    rng = np.random.default_rng(23)
+    x, w = rng.normal(size=(m, D)).astype(np.float32), rng.normal(size=(n, D)).astype(np.float32)
+    q, _ = Q.quantize_grouped(w, "bf16", wg, D, at=8192)
+    dram = np.zeros(cfg.DRAM_BYTES, np.uint8)
+    dram[:x.nbytes] = x.ravel().view(np.uint8)
+    dram[8192:8192+q.nbytes] = q.ravel()
+    dram[4096:4096+4*m] = np.array([0.5, 3, -2], np.float32).view(np.uint8)
+    rs, dst = n + 2, 4096
+    prog = [I.ld(0, 0, x.size), I.ld(4096, 2048, m), I.qact(0, m, 0, 1, D, afmt="fp16")]
+    for acc, alpha in ((False, None), (True, None), (True, 2048)):
+        prog.append(I.mm(8192, 0, dst, n, 1, q.shape[1], rs, m, 0, 0, unit=True, acc=acc,
+                         ascale=alpha, wf=I.WBF, grp=wg, afmt="fp16", rmax=True))
+    prog.append(I.halt())
+    ref = Machine(cfg, [prog], [dram.copy()]).run().slices[0]
+    _, t, _ = rtlsim.run(cfg, [prog], [dram.copy()], uarch=T.sim_uarch("v80"), axi=True, stall=25)
+    np.testing.assert_array_equal(t[0][dst:dst+m*rs+m], ref.tmem[dst:dst+m*rs+m])
+
+
+@pytest.mark.parametrize("fmt", A.CODES)
+def test_host_act_record(fmt):
+    D, kb = 32, 2
+    codes = np.arange(2 * kb * D, dtype=np.uint16).reshape(2, -1)
+    if A.width(fmt) == 2:
+        codes |= (0x80 + codes % 13) << 8
+    scales = np.array([1.0, 0.5], np.float32)
+    offsets = np.arange(2 * kb * 4, dtype=np.uint8).reshape(2, kb, 4)
+    rows = A.pack_rows(codes, scales, D, fmt, offsets)
+    end = D * kb
+    assert rows.shape == (2, I.qrow_bytes(kb, D, fmt))
+    np.testing.assert_array_equal(rows[:, :end], codes.astype(np.uint8))
+    if A.width(fmt) == 2:
+        np.testing.assert_array_equal(rows[:, end:2*end], codes >> 8)
+    for r in range(2):
+        for k in range(kb):
+            at = A.width(fmt)*end + 8*k
+            assert rows[r, at:at+4].tobytes() == scales[r:r+1].astype("<f4").tobytes()
+            tag = offsets[r, k].tobytes() if fmt == "int8" else bytes([A.code(fmt), 0, 0x54, 0x4f])
+            assert rows[r, at+4:at+8].tobytes() == tag
+    v, s, _ = A.unpack_rows(rows, D, fmt)
+    np.testing.assert_array_equal(v.view(np.uint8) if fmt == "int8" else v, codes)
+    np.testing.assert_array_equal(s, np.broadcast_to(scales[:, None], (2, kb)))

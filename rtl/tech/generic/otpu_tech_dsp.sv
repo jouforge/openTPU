@@ -137,3 +137,34 @@ module otpu_ppe #(parameter bit FIRST = 1'b0, parameter bit BF = 1'b1) (
   assign pcout = pr;
   assign p = pr[31:0];
 endmodule
+
+
+// Inner product of three signed 9 x 8 pairs. The sum advances on one enabled edge.
+module otpu_dot3 (
+  input  logic                  clk,
+  input  logic                  en,
+  input  logic [2:0][8:0]       a,
+  input  logic [2:0][7:0]       b,
+  output logic signed [17:0]    p
+);
+  always_ff @(posedge clk) if (en)
+    p <= 18'($signed(a[0]) * $signed(b[0])) + 18'($signed(a[1]) * $signed(b[1]))
+       + 18'($signed(a[2]) * $signed(b[2]));
+endmodule
+
+
+// FP32 multiply and add, each rounded separately, six enabled edges from operands to result.
+module otpu_fp_mac (
+  input  logic        clk,
+  input  logic        en,
+  input  logic [31:0] a, b, c,
+  output logic [31:0] p
+);
+  logic [31:0] prod, c1, c2;
+  always_ff @(posedge clk) if (en) begin
+    c1 <= c;
+    c2 <= c1;
+  end
+  otpu_fmul u_mul (.clk, .en, .a, .b, .y(prod));
+  otpu_fadd u_add (.clk, .en, .a(prod), .b(c2), .y(p));
+endmodule

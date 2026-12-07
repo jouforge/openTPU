@@ -54,7 +54,7 @@ def board_defines(p: dict) -> str:
 DERIVED = ("CH_LOG2", "DRAM_LOG2")
 # the arch knobs a --set changes ARCH_HASH with (as opentpu.target.build_config)
 KNOBS = ("MCOLS", "LANES", "ACT_ROWS", "TMEM_WORDS", "DSTEP", "SEQ_WC", "WG", "CHASH", "OUTER",
-         "DSTEP2", "SE_R", "KT", "ICACHE", "IMEM_WORDS")
+         "DSTEP2", "SE_R", "KT", "ICACHE", "IMEM_WORDS", "ACTFMT")
 
 
 def build_id(root: Path | None = None) -> int:

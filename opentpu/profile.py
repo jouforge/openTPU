@@ -37,7 +37,7 @@ from . import isa as I
 from . import rtlsim
 
 UNITS = ["DMA", "MXU", "QUANT", "VPU", "COLL"]
-OPNAMES = {I.LD: "LD", I.ST: "ST", I.DSTEP: "DSTEP", I.STREAM: "STREAM", I.LDA: "LDA", I.MM: "MM",
+OPNAMES = {I.LD: "LD", I.ST: "ST", I.DSTEP: "DSTEP", I.STREAM: "STREAM", I.LDA: "LDA", I.MM: "MM", I.MMF: "MMF",
            I.QACT: "QACT", I.QST: "QST", I.VOP: "VOP", I.GATHER: "GATHER", I.BAR: "BAR",
            I.RLD: "RLD", I.WAITW: "WAITW"}
 VFUNCS = {I.V_ADD: "add", I.V_SUB: "sub", I.V_RSUB: "rsub", I.V_MUL: "mul", I.V_MAX: "max",
@@ -125,9 +125,17 @@ def _describe(ins: I.Instr, cfg) -> tuple[str, str, int, int, int]:
         zero = ins.flags & I.F_SZERO
         return ("STREAM", f"{rows}x{cols}{' zero' if zero else ''}",
                 -(-rows * cols // I.DSTEP_LANES), n if zero else 2 * n, 0)
-    if op == I.MM:
+    if op in (I.MM, I.MMF):
         N, KB, M = w[3] & 0xFFFF, (w[3] >> 16) & 0xFF, (w[5] >> 16) & 0xFF
         acc = " +acc" if ins.flags & I.F_ACC else ""
+        if op == I.MMF:
+            wf = ins.flags >> I.WF_SHIFT & 7
+            fmt = next(name for name, code in I.WFORMATS.items() if code == wf)
+            rows = N * -(-M // cfg.MCOLS)
+            reads = KB * (2 if wf in (I.WHALF, I.WBF) else 1)
+            if not ins.flags & I.F_UNIT:
+                reads += 1 + (0 if ins.flags & I.F_RSC else KB)
+            return "MMF", f"{M}x{KB * D} . {N}x{KB * D}^T {fmt}{acc}", rows * KB * D, rows * reads, 0
         scales = 0 if ins.flags & I.F_UNIT else N * KB
         wf = (ins.flags >> I.WF_SHIFT) & 3
         if wf == I.W8:
@@ -141,13 +149,13 @@ def _describe(ins: I.Instr, cfg) -> tuple[str, str, int, int, int]:
         rows, KB = w[1] & 0xFF, w[1] >> 16
         n = rows * KB * D
         if ins.flags & I.F_QST:                 # (ST: its rows' bytes and records to DRAM too)
-            nb = rows * I.qrow_bytes(KB, D)
+            nb = rows * I.qrow_bytes(KB, D, ins.rd)
             return "QACT", f"{rows}x{KB * D} -> ACT + DRAM", 2 * -(-n // L), 0, -(-nb // D)
         return "QACT", f"{rows}x{KB * D} -> ACT", 2 * -(-n // L), 0, 0
     if op == I.LDA:
         # ACT RAM takes LANES bytes a cycle (a row's KB x D bytes, then a record a block)
         rows, KB = w[1] & 0xFF, w[1] >> 16
-        nb = rows * I.qrow_bytes(KB, D)
+        nb = rows * I.qrow_bytes(KB, D, ins.rd)
         return "LDA", f"{rows}x{KB * D} DRAM -> ACT", rows * KB * (D // (2 * L) + 1), \
             -(-nb // D), 0
     if op == I.QST:
@@ -195,7 +203,7 @@ class Profile:
             # port A delivers one scale word per MXU cycle, a PAIR MM's 8-byte scale pair at once
             ac = sum(r.porta // 2 if r.detail.endswith((" pair", " pair +acc")) else r.porta
                      for r in rs)
-            m = sum(r.work for r in rs if r.op == I.MM)
+            m = sum(r.work for r in rs if r.op in (I.MM, I.MMF))
             per.append({"portb": b, "porta": a, "porta_cycles": ac, "mxu": m,
                         "bound": max(ac, b, m)})
         bound = max(p["bound"] for p in per) if per else 0
@@ -237,7 +245,7 @@ class Profile:
         """Useful multiply-accumulates: every MM does M x N x KB*D."""
         tot = 0
         for r in self.recs:
-            if r.op == I.MM:
+            if r.op in (I.MM, I.MMF):
                 ins = self.programs[r.slice][r.pc]
                 N, KB, M = ins.w[3] & 0xFFFF, (ins.w[3] >> 16) & 0xFF, (ins.w[5] >> 16) & 0xFF
                 tot += M * N * KB * self.cfg.D
@@ -248,7 +256,7 @@ class Profile:
         MM, and gaps in between -- each gap blamed on the instruction that finished last before
         the MM was released (its dependency)."""
         rs = self.slice_recs(s)
-        mms = sorted((r for r in rs if r.op == I.MM and r.end >= 0), key=lambda r: r.start)
+        mms = sorted((r for r in rs if r.op in (I.MM, I.MMF) and r.end >= 0), key=lambda r: r.start)
         if not mms:
             return {"prologue": self.cycles, "epilogue": 0, "gaps": [], "blame": {}}
         def rel(r):
@@ -260,7 +268,7 @@ class Profile:
             busy_to = max(busy_to, prev.end)
             g = rel(m) - busy_to
             if g > 4:
-                cands = [r for r in rs if r.op != I.MM and 0 <= r.end <= rel(m) + 1]
+                cands = [r for r in rs if r.op not in (I.MM, I.MMF) and 0 <= r.end <= rel(m) + 1]
                 who = max(cands, key=lambda r: r.end) if cands else None
                 gaps.append((busy_to, rel(m), who.idx if who else -1))
                 key = (who.name, who.pc) if who else ("?", -1)
@@ -311,7 +319,7 @@ class Profile:
         with a TMEM field a register moves, not resolved}."""
         from . import waits as W
         prog, R0 = self.programs[s], [(0, 0)] * 16
-        regs = {I.LD: ("rb",), I.ST: ("rb",), I.VOP: ("ra", "rb", "rc", "rd"), I.MM: ("rc",),
+        regs = {I.LD: ("rb",), I.ST: ("rb",), I.VOP: ("ra", "rb", "rc", "rd"), I.MM: ("rc",), I.MMF: ("rc",),
                 I.QACT: ("ra",), I.GATHER: ("ra", "rb"), I.DSTEP: ("rb", "rc", "rd")}
         fps: dict = {}
 
@@ -405,7 +413,7 @@ def parse(trace: str, cfg, programs, name: str = "") -> Profile:
             slot, pc, op = int(kv["s"]), int(kv["pc"]), int(kv["op"], 16)
             ins = programs[s][pc]
             nm, det, work, pb, pa = _describe(ins, cfg)
-            unit = {I.LD: 0, I.ST: 0, I.DSTEP: 0, I.STREAM: 0, I.WAITW: 0, I.LDA: 0, I.MM: 1,
+            unit = {I.LD: 0, I.ST: 0, I.DSTEP: 0, I.STREAM: 0, I.WAITW: 0, I.LDA: 0, I.MM: 1, I.MMF: 1,
                     I.QACT: 2, I.QST: 2, I.VOP: 3}.get(op, 4)
             r = Rec(s, counts[s], pc, op, unit, c, name=nm, detail=det, comment=ins.comment,
                     work=work, portb=pb, porta=pa)

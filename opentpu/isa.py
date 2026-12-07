@@ -5,15 +5,17 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from . import actformat as A
+
 NOP, HALT, LI, ADDI, LOOP, BAR, RLD, WAITW = 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07
 LD, ST, DSTEP, STREAM, LDA = 0x10, 0x11, 0x12, 0x13, 0x14
-MM, QACT, QST = 0x20, 0x21, 0x22
+MM, QACT, QST, MMF = 0x20, 0x21, 0x22, 0x23
 VOP = 0x30
 GATHER = 0x40
 
 OPNAMES = {NOP: "NOP", HALT: "HALT", LI: "LI", ADDI: "ADDI", LOOP: "LOOP", BAR: "BAR", RLD: "RLD",
            WAITW: "WAITW",
-           LD: "LD", ST: "ST", DSTEP: "DSTEP", STREAM: "STREAM", LDA: "LDA", MM: "MM",
+           LD: "LD", ST: "ST", DSTEP: "DSTEP", STREAM: "STREAM", LDA: "LDA", MM: "MM", MMF: "MMF",
            QACT: "QACT",
            QST: "QST", VOP: "VOP", GATHER: "GATHER"}
 
@@ -24,7 +26,17 @@ WF_SHIFT = 4
 # int8 | int4 / E2M1 with a 6-bit multiplier per D/4 | E2M1 with an E4M3 scale per D/8; every
 # format a per-row fp32 scale Sw and power-of-two offsets dw under it (MX, docs/mx_mxu.md)
 W8, W4I, W4F, WNV = 0, 1, 2, 3
-WFORMATS = {"int8": W8, "int4": W4I, "fp4": W4F, "nvfp4": WNV}
+WHALF, WBF, WE4, WE5 = 4, 5, 6, 7
+WFORMATS = {"int8": W8, "int4": W4I, "fp4": W4F, "nvfp4": WNV,
+            "fp16": WHALF, "bf16": WBF, "e4m3": WE4, "e5m2": WE5}
+
+
+def block_bytes(wf, D):
+    """Streamed bytes per weight row and K block, excluding end padding."""
+    if wf in (W4I, W4F, WNV):
+        return D // 2
+    return (2 if wf in (WHALF, WBF) else 1) * D
+
 MX_W = {W8: 16, W4I: 11, W4F: 11, WNV: 13}   # the shift window W of each format
 F_PAIR = 0x40                   # MM, 4-bit only: column reuse, two K-blocks per cycle and row
 F_RSC = 0x80                    # MM: row scales only (each scale row is Sw[n]; dw 0, m 1)
@@ -501,7 +513,7 @@ def stream_hw_cfg(d: StreamDesc, flags: int = 0) -> dict | None:
 
 def mm(sa, ssa, out, n, kb, rs, ors, m, ab, srs, unit=False, acc=False, rmax=False,
        ascale=None, wf=W8, pair=False, k0=0, rsc=False, grp=1, kt=False, hld=0, ra=0, rb=0,
-       rc=0, comment=""):
+       rc=0, comment="", afmt=A.INT8):
     """MM (docs/isa.md). With `ascale` (a TMEM address; needs unit and acc) the old accumulator
     is first multiplied by a per-row factor: y = T[out] * T[ascale + j] + a.w (the
     flash-attention rescale, done in the MXU epilogue). The address travels in the (unused)
@@ -521,7 +533,11 @@ def mm(sa, ssa, out, n, kb, rs, ors, m, ab, srs, unit=False, acc=False, rmax=Fal
     _check(0 < n < 65536 and 0 < kb < 256 and 0 < m < 256 and 0 <= ab < 256
            and 0 <= ors < 65536 and 0 <= k0 < 256,
            f"MM: n {n}, kb {kb}, m {m}, ab {ab}, ors {ors}, k0 {k0}")
-    _check(wf in (W8, W4I, W4F, WNV), f"MM: weight format {wf}")
+    floating = A.code(afmt) != A.INT8 or wf >= WHALF
+    _check(wf in WFORMATS.values(), f"MM: weight format {wf}")
+    _check(not floating or not (pair or hld), "MMF: PAIR and split terms use the integer array")
+    if wf >= WHALF:
+        rsc = not unit
     _check(not pair or wf != W8, "MM: PAIR needs 4-bit weights")
     _check(not pair or k0 % 2 == 0, "MM: PAIR needs an even k0")
     _check(not rsc or wf != WNV, "MM: RSC does not take NVFP4")
@@ -541,7 +557,7 @@ def mm(sa, ssa, out, n, kb, rs, ors, m, ab, srs, unit=False, acc=False, rmax=Fal
     fl = (F_UNIT if unit else 0) | (F_ACC if acc else 0) | (F_RMAX if rmax else 0) | \
         (F_ASCALE if ascale is not None else 0) | (F_PAIR if pair else 0) | \
         (F_RSC if rsc else 0) | (wf << WF_SHIFT)
-    return Instr(MM, ra=ra, rb=rb, rc=rc, rd=grp.bit_length() - 1, flags=fl,
+    return Instr(MMF if floating else MM, ra=ra, rb=rb, rc=rc, rd=grp.bit_length() - 1, flags=fl,
                  w=_w(sa, ssa, out, n | (kb << 16) | (k0 << 24), rs | int(kt),
                       ors | (m << 16) | (ab << 24),
                       (srs | MM_SPL | (hld >> 10) << MM_HLD) if hld else srs),
@@ -549,7 +565,7 @@ def mm(sa, ssa, out, n, kb, rs, ors, m, ab, srs, unit=False, acc=False, rmax=Fal
 
 
 def qact(src, rows, ab, kb, srs, row=False, cscale=None, rscale=None, dup=False, ra=0,
-         lo=False, hl=False, store=None, rc=0, comment=""):
+         lo=False, hl=False, store=None, rc=0, comment="", afmt=A.INT8):
     """QACT. `cscale`/`rscale`: TMEM addresses of a per-column / per-row factor applied before
     quantization, x' = (x * T[rscale + r]) * T[cscale + c]. `dup`: ACT row r + rows receives
     a copy of row r in the same cycles (the odd K-blocks' column of an MM PAIR). `lo` (F_QLO,
@@ -560,6 +576,8 @@ def qact(src, rows, ab, kb, srs, row=False, cscale=None, rscale=None, dup=False,
     and drs is w7."""
     _check(0 < rows < 256 and 0 <= ab < 256 and 0 < kb < 65536,
            f"QACT: rows {rows}, ab {ab}, kb {kb}")
+    afmt = A.code(afmt)
+    _check(afmt == A.INT8 or not (lo or hl), "QACT: split terms need int8")
     _check(not hl or not (lo or dup), "QACT: HL with LO or DUP")
     _check(store is None or not hl, "QACT: ST with HL")
     fl = (F_ROW if row else 0) | (F_CSCALE if cscale is not None else 0) | \
@@ -570,23 +588,23 @@ def qact(src, rows, ab, kb, srs, row=False, cscale=None, rscale=None, dup=False,
     else:
         w = _w(src, rows | (ab << 8) | (kb << 16), store[0], cscale or 0, rscale or 0, srs,
                store[1])
-    return Instr(QACT, ra=ra, rc=rc if store is not None else 0, flags=fl, w=w,
+    return Instr(QACT, ra=ra, rc=rc if store is not None else 0, rd=afmt, flags=fl, w=w,
                  comment=comment)
 
 
-def qrow_bytes(kb: int, D: int) -> int:
+def qrow_bytes(kb: int, D: int, afmt=A.INT8) -> int:
     """QACT ST's and LDA's bytes a row (docs/isa.md "Quantize once"): its KB blocks' D bytes as
     ACT RAM holds them, then KB records of QREC bytes (the block's fp32 S, its NSUB offsets)."""
-    return kb * D + kb * QREC
+    return kb * (D * A.width(afmt) + QREC)
 
 
-def lda(dram, rows, ab, kb, drs, arow=0, ra=0, comment=""):
+def lda(dram, rows, ab, kb, drs, arow=0, ra=0, comment="", afmt=A.INT8):
     """LDA (DMA, Config.QONCE): rows rows of ACT bytes and records (QACT ST's, qrow_bytes a
     row), row r from DRAM R[ra] + dram + r drs, into ACT rows arow + r at blocks ab .. ab + kb
     - 1: the operand a QACT ST stored, unchanged."""
     _check(0 < rows < 256 and 0 <= ab < 256 and 0 < kb < 65536 and 0 <= arow < 65536,
            f"LDA: rows {rows}, ab {ab}, kb {kb}, ACT row {arow}")
-    return Instr(LDA, ra=ra, w=_w(dram, rows | (ab << 8) | (kb << 16), drs, arow),
+    return Instr(LDA, ra=ra, rd=A.code(afmt), w=_w(dram, rows | (ab << 8) | (kb << 16), drs, arow),
                  comment=comment)
 
 

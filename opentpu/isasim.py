@@ -10,6 +10,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from . import actformat as A
 from . import fp32 as F
 from . import isa as I
 from . import quant as Q
@@ -139,6 +140,7 @@ class Config:
     #                          chunk's DeltaNet layers by row blocks, chunks of DNCHUNK rows
     #                          (docs/deltanet_chunk.md: prep tiles to the
     #                          image's dnq, the chunked core, post tiles). 0: the recurrent rows
+    ACTFMT: bool = False     # typed ACT operands (CAPS2 bit26)
 
     @property
     def act_rows(self) -> int:
@@ -294,6 +296,8 @@ class Slice:
             dram_copy(self.dram, dram)
         self.tmem = np.zeros(cfg.TMEM_WORDS, dtype=np.uint32)
         self.act = np.zeros((cfg.act_rows, cfg.ACT_BLOCKS * cfg.D), dtype=np.int8)
+        self.act_hi = np.zeros_like(self.act, dtype=np.uint8) if cfg.ACTFMT else None
+        self.act_fmt = np.zeros((cfg.act_rows, cfg.ACT_BLOCKS), np.uint8) if cfg.ACTFMT else None
         # the scale record of each (row, block): the row's Sa and the sub-blocks' offsets da
         self.ascale = np.zeros((cfg.act_rows, cfg.ACT_BLOCKS), dtype=np.float32)
         self.adoff = np.zeros((cfg.act_rows, cfg.ACT_BLOCKS, Q.NSUB), dtype=np.uint8)
@@ -470,6 +474,8 @@ class Slice:
             return self._stream(ins)
         if op == I.LDA:
             return self._lda(ins)
+        if op == I.MMF:
+            return self._mmf(ins)
         if op == I.MM:
             return self._mm(ins)
         if op == I.QACT:
@@ -746,6 +752,105 @@ class Slice:
 
     MM_CHUNK = 1 << 22                    # (row, output, block, group) terms per numpy pass
 
+    def _mmf(self, ins):
+        """FP32 MXU. Keep six independent partials across blocks; round each multiply and add."""
+        if not self.cfg.ACTFMT:
+            raise SimError("MMF needs ACTFMT")
+        cfg, w = self.cfg, ins.w
+        D, R = cfg.D, 1 << ins.rd
+        src, scales, out = self.da(ins.ra, w[0]), self.da(ins.rb, w[1]), self.ta(ins.rc, w[2])
+        N, KB, k0 = w[3] & 65535, w[3] >> 16 & 255, w[3] >> 24
+        ors, M, ab = w[5] & 65535, w[5] >> 16 & 255, w[5] >> 24
+        wf = ins.flags >> I.WF_SHIFT & 7
+        fmt = next(name for name, n in I.WFORMATS.items() if n == wf)
+        if not N or not KB or not 0 < M <= cfg.act_rows or ab + KB > cfg.ACT_BLOCKS:
+            raise SimError("MMF dimensions exceed the ACT array")
+        if R != Q.grp_r(fmt, cfg.WG) and R != 1:
+            raise SimError("MMF weight group differs from the target")
+        stream = cfg.WG if R > 1 else 1
+        four, wide = fmt in Q.FOUR, wf in (I.WHALF, I.WBF)
+        unit, rsc = bool(ins.flags & I.F_UNIT), bool(ins.flags & I.F_RSC)
+        kt, rs = (R > 1 and bool(w[4] & 1)), w[4] & ~1
+        if kt and (not cfg.KT or wf not in (I.W8, I.W4I, I.W4F) or k0):
+            raise SimError("MMF invalid K tail")
+        n, i = np.arange(N), np.arange(D)
+        group, row = n // R, n % R
+        if (src % (stream * D) or rs % (stream * D)):
+            raise SimError("MMF streamed rows must be chunk aligned")
+        if wf < I.WHALF:
+            sw, offsets, mult = self._mx_scales(wf, scales, w[6], N, KB, k0, unit, rsc, R)
+        else:
+            sw = np.ones(N, np.float32) if unit else self.m32[
+                self._widx(scales + group * w[6] + 4 * row)].view(np.float32)
+        partial = np.zeros((6, M, N), np.float32)
+        phase = 0
+        for k in range(KB):
+            base = src + group * rs
+            chunk = np.full(N, k * (1 + wide) if R > 1 or not four else k // 2)
+            sk = np.full(N, k)
+            if kt:
+                odd = group % 2
+                base = src + (group // 2) * rs
+                chunk = np.where(k == KB - 1, KB - 1, k + odd * KB)
+                sk = np.where(odd, (k + 1) % KB, k)
+            chunk = chunk[:, None] + (i // (D // 2) if wide else 0)
+            addr = base[:, None] + chunk * (stream * D)
+            lane = row // 2 if four and R > 1 else row
+            h = Q.chunk_fold(addr // (stream * D), stream) if cfg.CHASH and R > 1 else 0
+            ix = i * 2 % D if wide else (k % 2 * D + i) // 2 if four and R == 1 else i
+            if kt and k == KB - 1:
+                ix = i % (D // 2) + (group % 2)[:, None] * (D // 2)
+            addr = addr + (lane[:, None] ^ h) * D + ix
+            if addr.max() + wide >= cfg.DRAM_BYTES:
+                raise SimError("MMF weight data out of bounds")
+            raw = self.dram[addr]
+            if four:
+                high = (row % 2)[:, None] if R > 1 else i % 2
+                wr = Q.DEC[fmt][(raw >> (4 * high)) & 15]
+            elif wf == I.W8:
+                wr = raw.view(np.int8)
+            else:
+                code = raw.astype(np.uint16) | (self.dram[addr + 1].astype(np.uint16) << 8) if wide else raw
+                wr = A.decode(code, fmt)
+            if wf < I.WHALF:
+                gi = i // (D // offsets.shape[-1])
+                dw, m = offsets[n, sk][:, gi], mult[n, sk][:, gi]
+                wr = F.ftz(np.ldexp((wr * m).astype(np.float32), -dw.astype(np.int32)))
+            if kt and k == KB - 1:
+                wr[:, D // 2:] = 0
+            block = slice((ab + k) * D, (ab + k + 1) * D)
+            low = self.act[:M, block]
+            af = self.act_fmt[:M, ab + k]
+            ar = np.empty((M, D), np.float32)
+            for f in np.unique(af):
+                mask = af == f
+                if f == A.INT8:
+                    da = np.repeat(self.adoff[:M, ab + k][mask], D // 4, axis=1)
+                    ar[mask] = np.ldexp(low[mask].astype(np.float32), -da.astype(np.int32))
+                else:
+                    code = low[mask].view(np.uint8).astype(np.uint16)
+                    if A.width(f) == 2:
+                        code |= self.act_hi[:M, block][mask].astype(np.uint16) << 8
+                    ar[mask] = A.decode(code, f)
+            if np.any(self.ascale[:M, ab + k].view(np.uint32) != self.ascale[:M, ab].view(np.uint32)):
+                raise SimError("MMF spans multiple QACT scales")
+            for col in range(D):
+                partial[phase] = F.add(F.mul(ar[:, col, None], wr[None, :, col]), partial[phase])
+                phase = (phase + 1) % 6
+        y = partial[0]
+        for v in partial[1:]:
+            y = F.add(y, v)
+        y = F.mul(F.mul(y, self.ascale[:M, ab, None]), sw)
+        idx = out + np.arange(M)[:, None] * ors + n
+        if ins.flags & I.F_ACC:
+            old = self.tget(idx)
+            if ins.flags & I.F_ASCALE:
+                old = F.mul(old, self.tget(self.ta(ins.rb, w[1]) + np.arange(M))[:, None])
+            y = F.add(old, y)
+        self.tput(idx, y)
+        if ins.flags & I.F_RMAX:
+            self.tput(out + M * ors + np.arange(M), F.chain_max(y))
+
     def _mm(self, ins: I.Instr) -> None:
         cfg, w = self.cfg, ins.w
         D = cfg.D
@@ -910,11 +1015,7 @@ class Slice:
             self.tput(out + M * ors + np.arange(M), mx)
 
     # ---------------------------------------------------------------- quantizer
-    def _quant_rows(self, src, rows, KB, srs, g, row_mode, cscale=None, rscale=None, lo=False):
-        """docs/isa.md "Quantization" of rows rows x KB*D at src (groups of g elements); lo: the
-        split's lo part (QACT F_QLO / QST F_SLO, SPLITQ)."""
-        if lo and not self.cfg.SPLITQ:
-            raise SimError("QACT/QST LO needs SPLITQ")
+    def _act_rows(self, src, rows, KB, srs, cscale=None, rscale=None):
         D = self.cfg.D
         idx = src + np.arange(rows)[:, None] * srs + np.arange(KB * D)[None, :]
         x = self.tget(idx)                                                  # [rows, KB*D]
@@ -922,6 +1023,12 @@ class Slice:
             x = F.mul(x, self.tget(rscale + np.arange(rows))[:, None])
         if cscale is not None:                     # QACT CSCALE: x * T[cscale + c]
             x = F.mul(x, self.tget(cscale + np.arange(KB * D))[None, :])
+        return x
+
+    def _quant_rows(self, src, rows, KB, srs, g, row_mode, cscale=None, rscale=None, lo=False):
+        if lo and not self.cfg.SPLITQ:
+            raise SimError("QACT/QST LO needs SPLITQ")
+        x = self._act_rows(src, rows, KB, srs, cscale, rscale)
         return F.quantize_mx(x, g, row_mode, lo)
 
     def _qact(self, ins: I.Instr) -> None:
@@ -947,21 +1054,40 @@ class Slice:
         if hl and (dup or ins.flags & I.F_QLO or ab + 2 * KB > cfg.ACT_BLOCKS
                    or KB * cfg.D > I.QHL_ELEMS):
             raise SimError("QACT HL: with DUP or LO, past ACT RAM, or rows over QHL_ELEMS")
+        fmt = A.code(ins.rd)
+        if fmt != A.INT8:
+            if not cfg.ACTFMT or hl or ins.flags & I.F_QLO:
+                raise SimError("floating QACT needs ACTFMT and an unsplit operand")
+            data, scale = A.quantize_rows(self._act_rows(src, rows, KB, srs, cs, rsc), fmt)
+            for r0 in ((0, rows) if dup else (0,)):
+                r = slice(r0, r0 + rows)
+                k = slice(ab * cfg.D, (ab + KB) * cfg.D)
+                self.act[r, k] = data.astype(np.uint8).view(np.int8)
+                if A.width(fmt) == 2:
+                    self.act_hi[r, k] = data >> 8
+                self.ascale[r, ab:ab + KB] = scale[:, None]
+                self.act_fmt[r, ab:ab + KB] = fmt
+                self.adoff[r, ab:ab + KB] = np.array([A.MARK | fmt], dtype="<u4").view(np.uint8)
+            if st:
+                self._qrows_out(self.da(ins.rc, w[2]), w[6], rows, KB, ab, "QACT ST", fmt)
+            return
         parts = ((ab, False), (ab + KB, True)) if hl else ((ab, bool(ins.flags & I.F_QLO)),)
         for a0, lo in parts:
             q, s, d = self._quant_rows(src, rows, KB, srs, cfg.D // Q.NSUB,
                                        bool(ins.flags & I.F_ROW), cs, rsc, lo)
             for r0 in ((0, rows) if dup else (0,)):  # DUP: rows r and r + rows, same bytes
+                if cfg.ACTFMT:
+                    self.act_fmt[r0:r0 + rows, a0:a0 + KB] = A.INT8
                 self.act[r0:r0 + rows, a0 * cfg.D:(a0 + KB) * cfg.D] = q
                 self.ascale[r0:r0 + rows, a0:a0 + KB] = s[:, None]
                 self.adoff[r0:r0 + rows, a0:a0 + KB] = d.reshape(rows, KB, Q.NSUB)
             if st:
                 self._qrows_out(self.da(ins.rc, w[2]), w[6], rows, KB, a0, "QACT ST")
 
-    def _qrow_addrs(self, base: int, drs: int, rows: int, KB: int, what: str) -> np.ndarray:
+    def _qrow_addrs(self, base: int, drs: int, rows: int, KB: int, what: str, fmt=A.INT8) -> np.ndarray:
         """QACT ST's and LDA's byte addresses [rows, qrow_bytes]: row r at base + r drs (a DRAM
         line apart at least, so that rows do not overlap; both multiples of QALIGN), in range."""
-        n = I.qrow_bytes(KB, self.cfg.D)
+        n = I.qrow_bytes(KB, self.cfg.D, fmt)
         if base % I.QALIGN or (rows > 1 and drs % I.QALIGN):
             raise SimError(f"{what}: rows at {base:#x}, {drs} bytes apart: not multiples of "
                            f"{I.QALIGN}")
@@ -974,18 +1100,18 @@ class Slice:
             raise SimError(f"slice {self.sid}: {what} at pc {self.pc}: byte address out of range")
         return a
 
-    def _qrows_out(self, base: int, drs: int, rows: int, KB: int, a0: int, what: str) -> None:
+    def _qrows_out(self, base: int, drs: int, rows: int, KB: int, a0: int, what: str, fmt=A.INT8) -> None:
         """ACT rows 0 .. rows - 1 at blocks a0 .. a0 + KB - 1 to DRAM (QACT ST): a row's KB x D
         bytes, then a block's record a block (its fp32 S, its NSUB offsets)."""
         D = self.cfg.D
-        a = self._qrow_addrs(base, drs, rows, KB, what)
-        rec = np.empty((rows, KB, I.QREC), np.uint8)
-        rec[:, :, :4] = np.ascontiguousarray(self.ascale[:rows, a0:a0 + KB]).view(np.uint8) \
-            .reshape(rows, KB, 4)
-        rec[:, :, 4:] = self.adoff[:rows, a0:a0 + KB]
+        a = self._qrow_addrs(base, drs, rows, KB, what, fmt)
         self._wguard(a, what)
-        self.dram[a] = np.concatenate(
-            [self.act[:rows, a0 * D:(a0 + KB) * D].view(np.uint8), rec.reshape(rows, -1)], axis=1)
+        k = slice(a0 * D, (a0 + KB) * D)
+        codes = self.act[:rows, k].view(np.uint8)
+        if A.width(fmt) == 2:
+            codes = codes.astype(np.uint16) | (self.act_hi[:rows, k].astype(np.uint16) << 8)
+        blocks = slice(a0, a0 + KB)
+        self.dram[a] = A.pack_rows(codes, self.ascale[:rows, blocks], D, fmt, self.adoff[:rows, blocks])
 
     def _lda(self, ins: I.Instr) -> None:
         """LDA: QACT ST's rows from DRAM into ACT rows arow .. at blocks ab .. ab + KB - 1, the
@@ -997,13 +1123,23 @@ class Slice:
         arow, D = w[3], cfg.D
         if not rows or not KB or arow + rows > cfg.act_rows or ab + KB > cfg.ACT_BLOCKS:
             raise SimError("LDA out of ACT RAM bounds")
-        x = self.dram[self._qrow_addrs(self.da(ins.ra, w[0]), w[2], rows, KB, "LDA")]
-        rec = np.ascontiguousarray(x[:, KB * D:]).reshape(rows, KB, I.QREC)
-        r = slice(arow, arow + rows)
-        self.act[r, ab * D:(ab + KB) * D] = x[:, :KB * D].view(np.int8)
-        self.ascale[r, ab:ab + KB] = np.ascontiguousarray(rec[:, :, :4]).view(np.float32) \
-            .reshape(rows, KB)
-        self.adoff[r, ab:ab + KB] = rec[:, :, 4:]
+        fmt = A.code(ins.rd)
+        if fmt and not cfg.ACTFMT:
+            raise SimError("floating LDA needs ACTFMT")
+        x = self.dram[self._qrow_addrs(self.da(ins.ra, w[0]), w[2], rows, KB, "LDA", fmt)]
+        try:
+            codes, scales, meta = A.unpack_rows(x, D, fmt)
+        except ValueError as exc:
+            raise SimError(f"LDA: {exc}") from exc
+        r, blocks = slice(arow, arow + rows), slice(ab, ab + KB)
+        k = slice(ab * D, (ab + KB) * D)
+        if cfg.ACTFMT:
+            self.act_fmt[r, blocks] = fmt
+        if A.width(fmt) == 2:
+            self.act_hi[r, k] = codes >> 8
+        self.act[r, k] = codes.astype(np.uint8).view(np.int8)
+        self.ascale[r, blocks] = scales
+        self.adoff[r, blocks] = meta
 
     def _qst(self, ins: I.Instr, dlo: int = 0) -> None:
         cfg, w = self.cfg, ins.w

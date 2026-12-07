@@ -79,6 +79,8 @@ module tb_board;
   parameter int SE_R       = 0;       // streams on an engine of their own (otpu_slice)
   parameter int DMA_DEPTH  = 128;     // otpu_dma DEPTH (otpu_slice)
   parameter int DMA_LDQ    = 1;       // otpu_dma LDQ (otpu_slice)
+  parameter bit ACTFMT     = 1'b0;      // typed stationary blocks
+  parameter bit MXU_DOT3   = 1'b0;      // grouped columns use three-term dot products
   parameter int MXU_PUMP   = 0;       // the MXU's array pumped on clk_f (otpu_mxu PUMP)
   parameter int VPU_FSUM   = 0;       // otpu_vpu FSUM: EXP2SUB's fused row sums (Config.FSUM)
   parameter int VPU_SIG    = 0;       // otpu_vpu VSIG: VOP SIGMOID / SILU (Config.VSIG)
@@ -181,7 +183,7 @@ module tb_board;
                .NAT_WPOST(NAT_WPOST), .NAT_SWG(NAT_SWG), .NAT_XPOST(NAT_XPOST), .NAT_XQB(0), .NAT_XSTG(NAT_XSTG), .NAT_XSTG_P(NAT_XSTG_P),
                .NAT_RHB(NAT_RHB), .NAT_WHB(NAT_WHB),
                .FIFO_DEPTH(FIFO_DEPTH),
-               .WG(WG), .CHASH(CHASH), .SE_R(SE_R), .DMA_DEPTH(DMA_DEPTH), .DMA_LDQ(DMA_LDQ), .MXU_PUMP(MXU_PUMP), .VPU_FSUM(VPU_FSUM), .VPU_SIG(VPU_SIG), .VPU_MAC(VPU_MAC), .VPU_OUTER1(VPU_OUTER1), .VPU_CNS(VPU_CNS), .OUTER(OUTER),
+               .WG(WG), .CHASH(CHASH), .SE_R(SE_R), .DMA_DEPTH(DMA_DEPTH), .DMA_LDQ(DMA_LDQ), .ACTFMT(ACTFMT), .MXU_DOT3(MXU_DOT3), .MXU_PUMP(MXU_PUMP), .VPU_FSUM(VPU_FSUM), .VPU_SIG(VPU_SIG), .VPU_MAC(VPU_MAC), .VPU_OUTER1(VPU_OUTER1), .VPU_CNS(VPU_CNS), .OUTER(OUTER),
                .DSTEP2(DSTEP2), .ST16(ST16), .ST16S(ST16S), .KT(KT), .MXU_SPL(MXU_SPL), .ICACHE(ICACHE), .IC_LINES(IC_LINES), .IC_PF(IC_PF),
                .AW(AW)) dut (
     .clk, .clk_f, .rst, .ctl_mrst, .calib, .ded, .temp(TEMP), .led,

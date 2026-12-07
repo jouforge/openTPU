@@ -166,6 +166,7 @@ module otpu_ctrl #(
   parameter bit VMAC = 1'b0,             // CAPS2 bit20: VOP MAC (otpu_vpu MAC)
   parameter bit OUTER1 = 1'b0,           // CAPS2 bit23: VOP OUTER decay one (otpu_vpu OUTER1)
   parameter bit QONCE  = 1'b0,           // CAPS2 bit24: QACT flag ST and LDA (otpu_quant, otpu_dma)
+  parameter bit ACTFMT = 1'b0,           // CAPS2 bit26: typed ACT blocks
   parameter bit SPLMM = 1'b0,            // CAPS2 bit25: MM SPL (otpu_mxu SPL)
   parameter int BHW = 0,                 // CAPS2 bits 11:6: the bank-half window's slice bytes, log2
   parameter int LDP = 2,                 // cycles after LOAD before the loaders' busy shows (>= 2)
@@ -274,7 +275,7 @@ module otpu_ctrl #(
   // bit4 BMC, bit3 SE_OWN, bit2 DSTEP2, bit1 NO_OUTER, bit0 GATHER
   initial if (BHW < 0 || BHW > 63) $fatal(1, "otpu_ctrl: BHW %0d (0 .. 63)", BHW);
   initial if (ST16 < 0 || ST16 > 2) $fatal(1, "otpu_ctrl: ST16 %0d (0 .. 2)", ST16);
-  localparam logic [31:0] CAPS2 = {6'd0, SPLMM, QONCE, OUTER1, QSTHL, QHL, VMAC, VSIG, ST16S, SPLITQ, FSUM, NC > 1, 2'(ST16), ICACHE, 6'(BHW), KT, HAS_BMC, SE_OWN, DSTEP2, !OUTER,
+  localparam logic [31:0] CAPS2 = {5'd0, ACTFMT, SPLMM, QONCE, OUTER1, QSTHL, QHL, VMAC, VSIG, ST16S, SPLITQ, FSUM, NC > 1, 2'(ST16), ICACHE, 6'(BHW), KT, HAS_BMC, SE_OWN, DSTEP2, !OUTER,
                                    COLL_GATHER || S > 1};
 
   logic [63:0] cycles;

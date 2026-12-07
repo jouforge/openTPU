@@ -144,6 +144,7 @@ module otpu_mxu
   parameter bit WASK  = 1'b1,    // XPOST at UltraRAM lanes: the weights' chain-stage and column
                                  //   skews are the lanes' per-column read addresses (g_xp g_u's
                                  //   g_wa; 0: skew registers after the lane's read, g_wcol's g_s)
+  parameter bit DOT3  = 1'b0,    // grouped columns with three-term integer dot products
   parameter bit AASK  = 1'b1,    // WG > 1: column 0's activation skew is the ACT RAM's read by
                                  //   stage (otpu_actram ASK = CLS; g_bc g_ab; 0: skews, g_ask)
   parameter bit KT    = 1'b0,    // WG > 1: MM's K tail, rs bit 0 under GRP (see the top)
@@ -267,6 +268,7 @@ module otpu_mxu
   localparam bit AA = AASK && GA && !PU;
   // PU: a row's sums at the deskew's end (otpu_mxpc's row 0 at S0 + 15 + PHOLD + j, deskewed)
   localparam int LR = PU ? MCOLS + 14 + 32'(PHOLD) : LROW;
+  initial if (DOT3 && (!GA || PU)) $fatal(1, "otpu_mxu: DOT3 needs grouped unpumped columns");
   initial if (AA && CLS < 2) $fatal(1, "otpu_mxu: AASK with chains of %0d (at least 2)", CLS);
   localparam bit KTE = KT && GA;            // (KT at WG 1: none)
   localparam bit SPE = SPL && GA;           // (SPL at WG 1: none)
@@ -1808,24 +1810,34 @@ module otpu_mxu
       end
       // columns past the first register their weights in the DSP (WREG), from the previous
       // column's hop (a copy of wc[j]; WG > 1: the last stage of the column's own skew)
-      otpu_pe #(.FIRST(i % CLS == 0), .LAST(i % CLS == CLS - 1), .WREG(j != 0), .PK(WG > 1)) u_pe (
-        .clk, .en(1'b1), .act(as_k[j][i]), .wlo(wpe[j][i][7:0]), .whi(wpe[j][i][15:8]),
-        .sel(GA || c_hi[j]),
-        .pcin((i % CLS == 0) ? 48'd0 : pc[j][(i % CLS == 0) ? i : i - 1]), .pcout(pc[j][i]),
-        .p(preg[j][i]));
+      if (!DOT3) begin : g_scalar
+        otpu_pe #(.FIRST(i % CLS == 0), .LAST(i % CLS == CLS - 1), .WREG(j != 0), .PK(WG > 1)) u_pe (
+          .clk, .en(1'b1), .act(as_k[j][i]), .wlo(wpe[j][i][7:0]), .whi(wpe[j][i][15:8]),
+          .sel(GA || c_hi[j]),
+          .pcin((i % CLS == 0) ? 48'd0 : pc[j][(i % CLS == 0) ? i : i - 1]), .pcout(pc[j][i]),
+          .p(preg[j][i]));
 `ifndef SYNTHESIS
-      // the DSP's select register is hi0[j] (both are c_hi[j], loaded every cycle; WG > 1: 1)
-      always @(posedge clk) begin
-        if (hi_v && u_pe.selr != (GA || hi0[j]))
-          $fatal(1, "otpu_mxu: PE %0d.%0d's select %0d is not hi0 %0d", j, i, u_pe.selr,
-                 GA || hi0[j]);
-      end
-      if (WG == 1 && j != 0) begin : g_wck
-        always @(posedge clk)
-          if (hi_v && {u_pe.whr, u_pe.wlr} != g_whop.wc[j][i])
-            $fatal(1, "otpu_mxu: PE %0d.%0d's weights are not wc", j, i);
-      end
+        // the DSP's select register is hi0[j] (both are c_hi[j], loaded every cycle; WG > 1: 1)
+        always @(posedge clk) begin
+          if (hi_v && u_pe.selr != (GA || hi0[j]))
+            $fatal(1, "otpu_mxu: PE %0d.%0d's select %0d is not hi0 %0d", j, i, u_pe.selr,
+                   GA || hi0[j]);
+        end
+        if (WG == 1 && j != 0) begin : g_wck
+          always @(posedge clk)
+            if (hi_v && {u_pe.whr, u_pe.wlr} != g_whop.wc[j][i])
+              $fatal(1, "otpu_mxu: PE %0d.%0d's weights are not wc", j, i);
+        end
 `endif
+      end
+    end
+    if (DOT3) begin : g_dot
+      for (genvar g = 0; g < D / CLS; g++) begin : g_chain
+        logic [CLS-1:0][7:0] act;
+        for (genvar i = 0; i < CLS; i++) assign act[i] = as_k[j][g*CLS+i];
+        otpu_mx_dot_chain #(.N(CLS), .WREG(j != 0)) u_dot (
+          .clk, .act, .weight(wpe[j][g*CLS +: CLS]), .p(preg[j][(g+1)*CLS-1]));
+      end
     end
   end
 
@@ -3708,4 +3720,49 @@ module otpu_skew #(parameter int W = 8, parameter int N = 1, parameter bit SRL =
     end
     assign q = r[N-1];
   end
+endmodule
+
+// One grouped column chain, with the same enabled-block latency as N scalar PEs. Stage i's
+// weights and activation arrive i clocks after stage 0. Meet at the last occupied lane of
+// each triple, then delay its partial sum to the end of the next triple. The bias at the
+// first triple lets the column end separate the two signed sums at bit 16.
+module otpu_mx_dot_chain #(parameter int N = 16, parameter bit WREG = 1'b0) (
+  input  logic                 clk,
+  input  logic [N-1:0][7:0]    act,
+  input  logic [N-1:0][15:0]   weight,
+  output logic [31:0]          p
+);
+  localparam int GROUPS = (N + 2) / 3;
+  logic [31:0] sums [GROUPS];
+  for (genvar g = 0; g < GROUPS; g++) begin : g_dot
+    localparam int LANES = N - 3*g < 3 ? N - 3*g : 3;
+    logic [2:0][8:0] a;
+    logic [2:0][7:0] lo, hi;
+    logic signed [17:0] sl, sh;
+    logic [31:0] carry;
+    for (genvar l = 0; l < 3; l++) begin : g_lane
+      if (l < LANES) begin : g_used
+        logic [7:0] ar, ad;
+        logic [15:0] wr, wd;
+        always_ff @(posedge clk) ar <= act[3*g+l];
+        if (WREG) always_ff @(posedge clk) wr <= weight[3*g+l];
+        else assign wr = weight[3*g+l];
+        otpu_skew #(.W(24), .N(LANES-1-l)) u_align (
+          .clk, .en(1'b1), .d({ar, wr}), .q({ad, wd}));
+        assign a[l] = {ad[7], ad};
+        assign {hi[l], lo[l]} = wd;
+      end else begin : g_pad
+        assign {a[l], hi[l], lo[l]} = '0;
+      end
+    end
+    otpu_dot3 u_lo (.clk, .en(1'b1), .a, .b(lo), .p(sl));
+    otpu_dot3 u_hi (.clk, .en(1'b1), .a, .b(hi), .p(sh));
+    if (g == 0) assign carry = 32'h00008000;
+    else begin : g_carry
+      otpu_skew #(.W(32), .N(LANES)) u_delay (
+        .clk, .en(1'b1), .d(sums[g-1]), .q(carry));
+    end
+    assign sums[g] = carry + 32'(sl) + {sh[15:0], 16'd0};
+  end
+  assign p = sums[GROUPS-1];
 endmodule

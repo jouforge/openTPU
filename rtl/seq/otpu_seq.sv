@@ -94,7 +94,8 @@ module otpu_seq
   parameter int IC_PF      = 2,       // ICACHE: the lines prefetched ahead of fa's (1 .. 4)
   // quantize-once (Config.QONCE; docs/isa.md "Quantize once"; otpu_pkg QO): QACT flag ST (w3 +=
   // R[rc]: its DRAM rows) and LDA (otpu_dma LDA: w1 += R[ra], w2 and w3 immediates)
-  parameter bit QONCE      = 1'b0
+  parameter bit QONCE      = 1'b0,
+  parameter bit ACTFMT     = 1'b0
 ) (
   input  logic                clk,
   input  logic                rst,
@@ -268,7 +269,7 @@ module otpu_seq
         s.dw = 1'b1; s.d[0] = r32(f.wr[0]); s.d[1] = r32(f.wr[2]);
         t0 = f.wr[1]; w0 = 1'b1; t1 = f.rd[0]; t2 = f.rd[1]; t3 = f.rd[2]; t4 = f.rd[3];
       end
-      OP_MM: begin
+      OP_MM, OP_MMF: begin
         s.d[0] = r32(f.rd[0]); s.d[1] = r32(f.rd[1]);
         t0 = f.wr[0]; w0 = 1'b1; h = f.wr[1];
         // rd[3]: ASCALE's TMEM words, or SPL's lo rows (WAITC's footprint), d[0]'s hull with them
@@ -604,7 +605,7 @@ module otpu_seq
   logic [AW-1:0] a1, a2, a3;
   always_comb begin
     dcmd.op = op; dcmd.flags = flags;
-    dcmd.lg = (WG > 1 && op == OP_MM) ? rd : 4'd0;
+    dcmd.lg = ((WG > 1 && op inside {OP_MM, OP_MMF}) || op == OP_QACT || op == OP_LDA) ? rd : 4'd0;
     a1 = AW'(iw[1]) + (is_str ? AW'(0) : rv(ra));
     a2 = AW'(iw[2]) + (is_str ? rv(ra) : rel2 ? rv(rb) : AW'(0));
     a3 = AW'(iw[3]) + (is_str ? rv(ra) : rel3 ? rv(rc) : AW'(0));
@@ -618,7 +619,9 @@ module otpu_seq
     dcmd.w7 = iw[7] + ((op == OP_VOP) ? rv32(rd) : 32'd0);
   end
   int dunit;
-  always_comb dunit = ((!STREAMS && (op == OP_DSTEP || op == OP_STREAM)) || (!QONCE && op == OP_LDA))
+  always_comb dunit = ((!STREAMS && (op == OP_DSTEP || op == OP_STREAM)) || (!QONCE && op == OP_LDA) ||
+                       (!ACTFMT && op == OP_MMF) ||
+                       (op inside {OP_QACT, OP_LDA} && rd != 0 && (!ACTFMT || rd > 4)))
                       ? -1 : unit_of(op);
 
   // ---- dispatch pipeline: R (the instruction at pc: registers resolved) -> P (footprint
@@ -1328,7 +1331,7 @@ module otpu_seq
   function automatic int fpd_word(input logic [7:0] op, input int s);
     case (op)
       OP_LD:           return (s == 0) ? 1 : 0;
-      OP_MM:           return (s == 0 || s == 3) ? 1 : (s == 1) ? 2 : 0;   // (3: SPL's lo)
+      OP_MM, OP_MMF:           return (s == 0 || s == 3) ? 1 : (s == 1) ? 2 : 0;   // (3: SPL's lo)
       OP_ST, OP_DSTEP: return (s == 4) ? 1 : 0;
       OP_STREAM:       return (s == 4) ? 2 : (s == 6) ? 3 : 0;
       OP_QST:          return (s == 4 || s == 6) ? 2 : (s == 5) ? 3 : 0;   // (6: HL's lo)
@@ -1488,7 +1491,7 @@ module otpu_seq
             end
             for (int j = 0; j < NWT; j++)
               if (wunit(j) == ui && ui != int'(c_unit) && ui != U_VPU &&
-                  ((j < NUNITS) ? wc_conf(i, 1'b0) : c_cmd.op == OP_MM && wc_conf(i, 1'b1))) begin
+                  ((j < NUNITS) ? wc_conf(i, 1'b0) : (c_cmd.op inside {OP_MM, OP_MMF}) && wc_conf(i, 1'b1))) begin
                 logic [3:0] k;
                 logic [CW-1:0] df;
                 k = c_sync[4 * j +: 4];
@@ -1741,7 +1744,7 @@ module otpu_seq
       OP_ST: return 1;
       OP_DSTEP, OP_STREAM: return 2;
       OP_WAITW: return 3;
-      OP_MM: return 4;
+      OP_MM, OP_MMF: return 4;
       OP_QACT: return 5;
       OP_QST: return 6;
       OP_VOP: return is_reduce(f) ? 8 : (f_cc(f) != CC_NONE) ? 9 : 7;
@@ -1830,7 +1833,7 @@ module otpu_seq
           kd = (u == U_DMA) ? wc_k[c_pc % NPC][5] : (u == U_Q) ? wc_k[c_pc % NPC][6] : 0;
           if (u == int'(c_unit) && u != U_VPU) begin k = 0; kd = 0; end   // started first
           wc_dep[i] = k != 0 && y >= k - 1;
-          wc_depd[i] = (c_cmd.op == OP_MM) ? (kd != 0 && y >= kd - 1) : wc_dep[i];
+          wc_depd[i] = (c_cmd.op inside {OP_MM, OP_MMF}) ? (kd != 0 && y >= kd - 1) : wc_dep[i];
           if (u == U_VPU && (hz_wcvx == 1 || (hz_wcvx == 2 && c_unit == U_VPU) ||
                              (hz_wcvx == 3 && c_unit != U_VPU))) begin
             logic [1:0] cf;

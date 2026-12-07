@@ -128,6 +128,8 @@ module otpu_board #(
   parameter int SE_R        = 0,       // streams on an engine of their own (otpu_slice)
   parameter int DMA_DEPTH   = 128,     // otpu_dma DEPTH: a DSTEP's read-ahead (otpu_slice)
   parameter int DMA_LDQ     = 1,       // otpu_dma LDQ: 2, an LD's DRAM reads under the command before it
+  parameter bit ACTFMT     = 1'b0,      // typed stationary blocks
+  parameter bit MXU_DOT3   = 1'b0,      // grouped columns use three-term dot products
   parameter int MXU_PUMP    = 0,       // the MXU's array pumped on clk_f (otpu_mxu PUMP)
   parameter int VPU_FSUM    = 0,       // otpu_vpu FSUM: EXP2SUB's fused row sums (Config.FSUM)
   parameter int VPU_SIG     = 0,       // otpu_vpu VSIG: VOP SIGMOID / SILU (Config.VSIG)
@@ -394,7 +396,7 @@ module otpu_board #(
               .SPLITQ(QUANT_SPLIT), .QHL(QUANT_HL), .QSTHL(QUANT_QSTHL),
               .VSIG(VPU_SIG != 0 && DSTEP && LANES == 8 && D >= 32),
               .VMAC(VPU_MAC != 0), .OUTER1(VPU_OUTER1 != 0), .QONCE(QONCE),
-              .SPLMM(MXU_SPL != 0 && WG > 1),
+              .ACTFMT(ACTFMT), .SPLMM(MXU_SPL != 0 && WG > 1),
               .LDP(S > 1 ? 2 + 2 * XRS : 2),  // LOAD to a slice's busy and back
               // each slice on its NCH channels' 2^CH_LOG2 bytes each (otpu_native_dram)
               .S(S), .TMEM_WORDS(TMEM_WORDS), .IMEM_WORDS(IMEM_WORDS), .ACT_BLOCKS(ACT_BLOCKS),
@@ -487,7 +489,7 @@ module otpu_board #(
                .MXU_RF_STYLE(MXU_RF_STYLE), .MXU_FIFO_STYLE(MXU_FIFO_STYLE), .MXU_WASK(MXU_WASK),
                .MXU_RF_ROWS(MXU_RF_ROWS), .MXU_BRAW(MXU_BRAW), .MXU_AASK(MXU_AASK),
                .IMEM_WC_STYLE(IMEM_WC_STYLE),
-               .WG(WG), .SE_R(SE_R), .DMA_DEPTH(DMA_DEPTH), .DMA_LDQ(DMA_LDQ), .MXU_PUMP(MXU_PUMP), .VPU_FSUM(VPU_FSUM), .VPU_SIG(VPU_SIG), .VPU_MAC(VPU_MAC), .VPU_OUTER1(VPU_OUTER1), .VPU_CNS(VPU_CNS), .OUTER(OUTER), .XPOST(NAT_XPOST), .XQB(NAT_XQB),
+               .WG(WG), .SE_R(SE_R), .DMA_DEPTH(DMA_DEPTH), .DMA_LDQ(DMA_LDQ), .ACTFMT(ACTFMT), .MXU_DOT3(MXU_DOT3), .MXU_PUMP(MXU_PUMP), .VPU_FSUM(VPU_FSUM), .VPU_SIG(VPU_SIG), .VPU_MAC(VPU_MAC), .VPU_OUTER1(VPU_OUTER1), .VPU_CNS(VPU_CNS), .OUTER(OUTER), .XPOST(NAT_XPOST), .XQB(NAT_XQB),
                .CHASH(CHASH), .DSTEP2(DSTEP2), .ST16(ST16), .ST16S(ST16S), .KT(KT), .MXU_SPL(MXU_SPL), .ICACHE(ICACHE), .IC_LINES(IC_LINES),
                .IC_PF(IC_PF), .AW(AW)) u_slice (
     .clk, .clk_f, .sys_rst(x_srst[0]), .rst(x_rst[0]), .rinit(x_arg[0]), .ld_start(x_ld_start[0]),
@@ -655,7 +657,7 @@ module otpu_board #(
                  .MXU_RF_STYLE(MXU_RF_STYLE), .MXU_FIFO_STYLE(MXU_FIFO_STYLE), .MXU_WASK(MXU_WASK),
                  .MXU_RF_ROWS(MXU_RF_ROWS), .MXU_BRAW(MXU_BRAW), .MXU_AASK(MXU_AASK),
                  .IMEM_WC_STYLE(IMEM_WC_STYLE),
-                 .WG(WG), .SE_R(SE_R), .DMA_DEPTH(DMA_DEPTH), .DMA_LDQ(DMA_LDQ), .MXU_PUMP(MXU_PUMP), .VPU_FSUM(VPU_FSUM), .VPU_SIG(VPU_SIG), .VPU_MAC(VPU_MAC), .VPU_OUTER1(VPU_OUTER1), .VPU_CNS(VPU_CNS), .OUTER(OUTER), .XPOST(NAT_XPOST), .XQB(NAT_XQB),
+                 .WG(WG), .SE_R(SE_R), .DMA_DEPTH(DMA_DEPTH), .DMA_LDQ(DMA_LDQ), .ACTFMT(ACTFMT), .MXU_DOT3(MXU_DOT3), .MXU_PUMP(MXU_PUMP), .VPU_FSUM(VPU_FSUM), .VPU_SIG(VPU_SIG), .VPU_MAC(VPU_MAC), .VPU_OUTER1(VPU_OUTER1), .VPU_CNS(VPU_CNS), .OUTER(OUTER), .XPOST(NAT_XPOST), .XQB(NAT_XQB),
                  .CHASH(CHASH), .DSTEP2(DSTEP2), .ST16(ST16), .ST16S(ST16S), .KT(KT), .MXU_SPL(MXU_SPL), .ICACHE(ICACHE), .IC_LINES(IC_LINES),
                  .IC_PF(IC_PF), .AW(AW)) u_slice (
       .clk, .clk_f, .sys_rst(x_srst[s]), .rst(x_rst[s]), .rinit(x_arg[s]), .ld_start(x_ld_start[s]),

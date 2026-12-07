@@ -2,7 +2,7 @@
 
 openTPU builds for several targets from one source tree: the YPCB-00338 card in production, the
 BCU1525 (Virtex UltraScale+ VU9P, four DDR4 DIMMs: four targets, below), the
-[Alveo V80](v80.md) (platform 8, WG8, generic cells, 32 GiB HBM2e), ASICs (NanGate45 with OpenROAD now), and
+[Alveo V80](v80.md) (platform 8, WG8, Versal DSP cells, 32 GiB HBM2e), ASICs (NanGate45 with OpenROAD now), and
 whatever comes next. A target is one file, `targets/<name>.toml`; everything that depends on it
 is derived from that file by `opentpu/target.py`. The design rationale is in
 `docs/superpowers/specs/2026-10-10-multi-target-design.md`.
@@ -61,7 +61,7 @@ CFG_HASH changes, and the host refuses programs compiled for the other.
 |---|---|---|
 | `[arch]` | the `opentpu.isasim.Config` fields: S, D, MCOLS, ACT_BLOCKS, ACT_ROWS, TMEM / IMEM words, DRAM bytes per slice, LANES, PAIR / DSTEP / STREAM, SEQ_WC (EXPERIMENTAL: the sequencer's wait entries, which the host loads with every program; docs/isa.md "Wait counts"), OUTER (false: a VPU without VOP OUTER, otpu_board OUTER 0 and CAPS2 bit1; the WG targets', whose DeltaNet runs DSTEP), DSTEP2 (true: DSTEP's pair, otpu_board DSTEP2 1 and CAPS2 bit2; the WG targets') | the compiler and the programs. Two targets with the same arch run the same programs |
 | `[uarch]` | timing-only RTL parameters: MXU_IMPL, MXU_E (optional), VPU_CL, ULANES, TMEM_IMPL, RPB / WPB, WIN, FIFO_DEPTH, the trace buffer | the RTL, the co-simulation |
-| `[tech]` | the cell family (`rtl/tech/<family>`: generic, xilinx7, xilinxus, asic), the part or the PDK | the RTL file list |
+| `[tech]` | the cell family (`rtl/tech/<family>`: generic, xilinx7, xilinxus, xilinxversal, asic), the part or the PDK | the RTL file list |
 | `[platform]` | the board: memory type and rate, channels per slice, bytes a slice addresses per channel, the channel beat (an FPGA's: the native adapter's NCH and CB, `rtl/mem/otpu_native_dram.sv`; NCH x channel bytes = DRAM bytes), the host link, the core clock | the board flow, the host runtime |
 
 Every `[arch]` field is stated (but WG, OUTER and DSTEP2, which default to 1, true and false:
@@ -110,7 +110,9 @@ ACT RAM or DRAM than the device has.
   mx_mxu.md section 9): `generic` (behavioural:
   the simulators and the ASIC flows), `xilinx7` (DSP48E1: the YPCB card), `xilinxus` (DSP48E2:
   UltraScale+). `tests/test_tech.py` checks that the xilinx7 cells equal the generic ones cycle
-  for cycle on yosys's DSP48E1 model.
+  for cycle on yosys's DSP48E1 model. The V80 uses `xilinxversal/otpu_tech_dsp.sv`
+  for both the DSP58 INT8 three-term dot product and the DSPFP32 multiply/add.
+  The matching `generic` cells run in Verilator. The Versal cell tests use Vivado's UNISIM library.
 - `rtl/shell/`: what the PCIe + native-memory FPGA boards share (control block, trace, the
   channel bridges, XDMA's split, `otpu_board`). The native DRAM adapter is `rtl/mem/otpu_native_dram.sv`.
 - `rtl/boards/<board>/`: the board's top and its clock / memory / host wiring.

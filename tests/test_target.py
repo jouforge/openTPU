@@ -104,6 +104,7 @@ def _hash_without_numerics(cfg) -> int:
     d.pop("VSIG")
     d.pop("VMAC")
     d.pop("OUTER1")
+    d.pop("ACTFMT")
     d.pop("QONCE")
     d.pop("SPLMM")
     s = json.dumps({k: (int(v) if isinstance(v, bool) else v) for k, v in sorted(d.items())},
@@ -1220,7 +1221,7 @@ def test_tech_families_define_the_same_cells():
         return mods
     ref = iface(ROOT / "rtl/tech/generic/otpu_tech_dsp.sv")
     assert set(ref) == {"otpu_pe", "otpu_mxce", "otpu_ppe"}
-    for fam in ("xilinx7", "xilinxus"):
+    for fam in ("xilinx7", "xilinxus", "xilinxversal"):
         assert iface(ROOT / f"rtl/tech/{fam}/otpu_tech_dsp.sv") == ref, fam
 
 
@@ -1281,10 +1282,10 @@ def test_the_slice_reads_dram_writes_through_the_sw_register():
                  ("assign mxu_agnt = a_rdy_i;", "assign mxu_agnt = a_rdy;"),
                  ("else if (!ld_go) ld_go <= rd_idle_i && !ic_busy;",
                   "else if (!ld_go) ld_go <= rd_idle && !ic_busy;"),
-                 (".b_rdata(b_rdata_i),\n", ".b_rdata,\n")):
+                 ("    .b_rdata(b_rdata_i),\n    .w_req", "    .b_rdata,\n    .w_req")):
         assert txt.count(a) == 1, a
         bad = txt.replace(a, b)
-        assert [t for _, t in _slice_sw_uses(bad)] == [b.strip()], b
+        assert [t for _, t in _slice_sw_uses(bad)] == [b.splitlines()[0].strip()], b
 
 
 def test_the_board_counts_the_port_registers_as_requests_pending():

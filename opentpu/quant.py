@@ -35,6 +35,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from . import actformat as A
+
 # E2M1 (FP4): 1 sign, 2 exponent, 1 mantissa bit, no inf/NaN. Codes 0..7 are the magnitudes.
 E2M1 = np.array([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], np.float32)
 E2M1_MAX = 6.0
@@ -267,6 +269,7 @@ DEC = {"int4": DEC_INT4, "fp4": DEC_FP4, "nvfp4": DEC_FP4}
 NSUB = 4                       # sub-blocks per K-block (QACT's offsets, int4 / fp4's multipliers)
 NVG = 8                        # nvfp4: E4M3 groups per K-block
 MXU_FORMATS = ("int8", "int4", "fp4", "nvfp4")
+FP_FORMATS = ("fp16", "bf16", "e4m3", "e5m2")
 FOUR = ("int4", "fp4", "nvfp4")
 MMAX = 63                      # int4 / fp4: the largest 6-bit multiplier
 DW_MAX = 255                   # an offset byte
@@ -286,7 +289,7 @@ def pack4(codes: np.ndarray) -> np.ndarray:
 
 def row_bytes(K: int, fmt: str, D: int = 128) -> int:
     """DRAM bytes of one streamed row of K elements (4-bit rows padded to whole D-byte chunks)."""
-    return K if fmt == "int8" else -(-K // (2 * D)) * D
+    return -(-K // (2 * D)) * D if fmt in FOUR else K * A.width(fmt)
 
 
 def scale_bytes(K: int, fmt: str, D: int = 128, rsc: bool = False) -> int:
@@ -297,7 +300,7 @@ def scale_bytes(K: int, fmt: str, D: int = 128, rsc: bool = False) -> int:
     if K % D:
         raise ValueError(f"inner dimension {K} is not a multiple of D={D}")
     KB = K // D
-    if rsc:
+    if rsc or fmt in A.CODES and fmt != "int8":
         return 4
     if fmt == "int8":
         return 4 + 4 * -(-KB // 4)
@@ -462,6 +465,10 @@ def dequantize_mxu(rows: np.ndarray, srows: np.ndarray | None, fmt: str, K: int,
     """The matrix [N, K] (float64) that MXU rows and their scale rows stand for: w m 2^-dw Sw
     (srows None: UNIT, the elements themselves). A denormal Sw is 0 (the MXU's epilogue
     flushes it)."""
+    if fmt in A.CODES and fmt != "int8":
+        dtype = "<u2" if A.width(fmt) == 2 else np.uint8
+        w = A.decode(np.ascontiguousarray(rows).view(dtype)[:, :K], fmt).astype(np.float64)
+        return w if srows is None else w * np.ascontiguousarray(srows[:, :4]).view("<f4")
     w = elements(rows, fmt, K).astype(np.float64)
     if srows is None:
         return w
@@ -488,6 +495,10 @@ def quantize_mx(W: np.ndarray, fmt: str, D: int = 128):
     N, K = W.shape
     if K % D:
         raise ValueError(f"inner dimension {K} is not a multiple of D={D}")
+    if fmt in A.CODES and fmt != "int8":
+        q, scale = A.quantize_rows(W, fmt)
+        return np.ascontiguousarray(q.astype(q.dtype.newbyteorder("<"))).view(np.uint8), \
+            np.ascontiguousarray(scale[:, None], dtype="<f4").view(np.uint8)
     if fmt == "int8":
         q, Sw, dw = _int8x(W, D)
         return q.view(np.uint8), pack_scales(fmt, Sw, dw=dw)
@@ -534,7 +545,7 @@ def part_scales(srows: np.ndarray, fmt: str, k0: int, kb: int) -> np.ndarray:
         out[:, 4:4 + kb] = srows[:, 4 + k0:4 + k0 + kb]
     elif fmt in ("int4", "fp4"):
         out[:, 8:8 + 4 * kb] = srows[:, 8 + 4 * k0:8 + 4 * (k0 + kb)]
-    else:
+    elif fmt == "nvfp4":
         out[:, 16:16 + 8 * kb] = srows[:, 16 + 8 * k0:16 + 8 * (k0 + kb)]
     return out
 
@@ -543,8 +554,9 @@ def part_rows(rows: np.ndarray, fmt: str, c0: int, c1: int, D: int = 128) -> np.
     """Columns c0 .. c1 of MXU element rows as rows of their own (4-bit: c0 a multiple of 2D,
     a whole D-byte chunk)."""
     rows = np.asarray(rows, np.uint8)
-    if fmt == "int8":
-        return np.ascontiguousarray(rows[:, c0:c1])
+    if fmt not in FOUR:
+        size = A.width(fmt)
+        return np.ascontiguousarray(rows[:, size*c0:size*c1])
     if c0 % (2 * D):
         raise ValueError(f"a 4-bit column part starts on a whole chunk ({c0})")
     out = np.zeros((rows.shape[0], row_bytes(c1 - c0, fmt, D)), np.uint8)
@@ -584,10 +596,12 @@ def gathered_rows(rows: np.ndarray, srows: np.ndarray, fmt: str, K: int, C: int,
     if S == 1:
         return rows, srows
     f = K // S
-    if K % S or f % C or C % (D if fmt == "int8" else 2 * D):
+    if K % S or f % C or C % (2 * D if fmt in FOUR else D):
         raise ValueError(f"{K} columns: {S} slices in chunks of {C} ({fmt}, D {D})")
     starts = [t * f + c * C for c in range(f // C) for t in range(S)]
     er = np.concatenate([part_rows(rows, fmt, a, a + C, D) for a in starts], 1)
+    if fmt in FP_FORMATS:
+        return er, srows.copy()
     hdr, per = (4, 1) if fmt == "int8" else (8, 4) if fmt in ("int4", "fp4") else (16, 8)
     sr = np.array(srows, np.uint8)
     kb = C // D
@@ -650,14 +664,14 @@ SCALE_DATA = {"int8": 1, "int4": 4, "fp4": 4, "nvfp4": 8}   # a block's scale da
 def grp_r(fmt: str, wg: int) -> int:
     """The rows of a group on a machine of `wg` lanes: wg (int8), 2 wg (a 4-bit format: two rows
     a lane); 1 at wg = 1."""
-    return wg if wg == 1 or fmt == "int8" else 2 * wg
+    return 2 * wg if wg > 1 and fmt in FOUR else wg
 
 
 def swp(fmt: str, R: int, rsc: bool = False) -> int:
     """The Sw part of a scale area of R rows: R words, padded so that a block's entries stay
     aligned: 4 R (int8, RSC); int4 / fp4 8 at R = 1 (PAIR's two words), 4 R above (a block's
     R words); NVFP4 16 at R = 1, 8 R above. At R = 1, the scale row's header."""
-    if rsc or fmt == "int8":
+    if rsc or fmt not in FOUR:
         return 4 * R
     if fmt in ("int4", "fp4"):
         return 8 if R == 1 else 4 * R
@@ -672,7 +686,7 @@ def grp_rows(N: int, R: int) -> int:
 def grp_row_bytes(K: int, fmt: str, D: int = 128, wg: int = 1) -> int:
     """The group stride of a grouped [., K] matrix: its chunks, wg x D bytes each (int8: a
     D-block a chunk; 4-bit at wg > 1: a D-block of the group's 2 wg rows a chunk)."""
-    if wg == 1 or fmt == "int8":
+    if wg == 1 or fmt not in FOUR:
         return row_bytes(K, fmt, D) * wg
     if K % D:
         raise ValueError(f"inner dimension {K} is not a multiple of D={D}")
@@ -686,7 +700,7 @@ def grp_scale_bytes(K: int, fmt: str, D: int = 128, wg: int = 1, rsc: bool = Fal
         raise ValueError(f"inner dimension {K} is not a multiple of D={D}")
     R = grp_r(fmt, wg)
     p = swp(fmt, R, rsc)
-    n = p if rsc else p + (K // D) * R * SCALE_DATA[fmt]
+    n = p if rsc or fmt not in SCALE_DATA else p + (K // D) * R * SCALE_DATA[fmt]
     return -(-n // p) * p
 
 
@@ -766,7 +780,7 @@ def ungroup_rows(data: np.ndarray, N: int, wg: int, D: int = 128,
 def _scale_parts(srows: np.ndarray, fmt: str, KB: int, rsc: bool):
     """Natural scale rows -> (Sw bytes [N, 4], block data [N, KB, sb] or None)."""
     srows = np.asarray(srows, np.uint8)
-    if rsc:
+    if rsc or fmt not in SCALE_DATA:
         return srows[:, :4], None
     h, sb = swp(fmt, 1), SCALE_DATA[fmt]
     return srows[:, :4], srows[:, h:h + KB * sb].reshape(-1, KB, sb)
@@ -801,7 +815,7 @@ def ungroup_scales(areas: np.ndarray, fmt: str, K: int, N: int, wg: int, D: int 
     R = grp_r(fmt, wg)
     out = np.zeros((G * R, scale_bytes(K, fmt, D, rsc)), np.uint8)
     out[:, :4] = areas[:, :4 * R].reshape(G * R, 4)
-    if not rsc:
+    if not rsc and fmt in SCALE_DATA:
         h, sb, p = swp(fmt, 1), SCALE_DATA[fmt], swp(fmt, R)
         d = areas[:, p:p + KB * R * sb].reshape(G, KB, R, sb).transpose(0, 2, 1, 3)
         out[:, h:h + KB * sb] = d.reshape(G * R, KB * sb)

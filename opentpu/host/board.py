@@ -927,6 +927,8 @@ class SimTransport:
             p["VPU_MAC"] = 1
         if (cfg.OUTER1 or rp.get("VPU_OUTER1")) and not cfg.OUTER:   # OUTER decay one (bit23)
             p["VPU_OUTER1"] = 1
+        if cfg.ACTFMT or rp.get("ACTFMT"):
+            p["ACTFMT"] = 1
         if cfg.QONCE or rp.get("QONCE"):            # QACT ST, LDA (CAPS2 bit24)
             p["QONCE"] = 1
         # the VPU's composites (VPU_CNS 5: two passes), the MXU's pumped array (MXU_PUMP, on
@@ -1033,7 +1035,7 @@ class SimTransport:
             SPLITQ=p.get("QUANT_SPLIT", 0), ST16S=p.get("ST16S", 0), QHL=p.get("QUANT_HL", 0),
             QSTHL=p.get("QUANT_QSTHL", 0), VSIG=p.get("VPU_SIG", 0), VMAC=p.get("VPU_MAC", 0),
             OUTER1=p.get("VPU_OUTER1", 0), QONCE=p.get("QONCE", 0),
-            SPLMM=p.get("MXU_SPL", 0))
+            SPLMM=p.get("MXU_SPL", 0), ACTFMT=p.get("ACTFMT", 0))
         if self.bcuwg:
             bc = replace(bc, DRAM_BYTES=self.nch << self.caw + 7)
         else:                       # tb_board: the DRAM its otpu_board reports (DRAM_LOG2, 4 GiB
@@ -2058,7 +2060,7 @@ def device_config(info: dict, **kw):
            "KT": _kt(info), "ICACHE": _icache(info), "ST16": _st16(info),
            "FSUM": _fsum(info), "SPLITQ": _splitq(info), "ST16S": _st16s(info),
            "QHL": _qhl(info), "QSTHL": _qsthl(info), "VSIG": _vsig(info), "VMAC": _vmac(info),
-           "OUTER1": _outer1(info), "QONCE": _qonce(info), "SPLMM": _splmm(info),
+           "OUTER1": _outer1(info), "ACTFMT": _actfmt(info), "QONCE": _qonce(info), "SPLMM": _splmm(info),
            "BHW": (info.get("caps2") or {}).get("bhw", 0)}
     c = info.get("cfg")
     if c:                                         # register map 4: the device says the rest
@@ -2192,6 +2194,10 @@ def _qonce(info: dict) -> bool:
     return (info.get("caps2") or {}).get("qonce", False)
 
 
+def _actfmt(info: dict) -> bool:
+    return (info.get("caps2") or {}).get("actfmt", False)
+
+
 def _splmm(info: dict) -> bool:
     """The MXU runs MM SPL (a split's terms as one MM): CAPS2 bit25 (clear on every bitstream
     before it)."""
@@ -2250,7 +2256,7 @@ def _reg_config(info: dict, aw: int, wc_win: int = 16):
                         ICACHE=_icache(info), ST16=_st16(info), FSUM=_fsum(info),
                         SPLITQ=_splitq(info), ST16S=_st16s(info), QHL=_qhl(info),
                         QSTHL=_qsthl(info), VSIG=_vsig(info), VMAC=_vmac(info),
-                        OUTER1=_outer1(info), QONCE=_qonce(info), SPLMM=_splmm(info), AW=aw,
+                        OUTER1=_outer1(info), ACTFMT=_actfmt(info), QONCE=_qonce(info), SPLMM=_splmm(info), AW=aw,
                         BHW=(info.get("caps2") or {}).get("bhw", 0),
                         WC_WIN=wc_win if c.get("SEQ_WC") else 16, **sizes)
 
@@ -2383,6 +2389,7 @@ def check_fits(cfg, info: dict) -> None:
                          ("VMAC", _vmac, "VOP MAC (CAPS2 bit20)"),
                          ("QHL", _qhl, "QACT flag HL (CAPS2 bit21)"),
                          ("QSTHL", _qsthl, "QST HL (CAPS2 bit22)"),
+                         ("ACTFMT", _actfmt, "typed ACT operands (CAPS2 bit26)"),
                          ("SPLMM", _splmm, "MM SPL, a split's terms as one MM (CAPS2 bit25)")):
         if getattr(cfg, k, False) and not has(info):
             raise ConfigMismatch(f"the programs take {what} (Config.{k}) and the bitstream has "

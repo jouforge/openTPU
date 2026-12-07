@@ -17,9 +17,9 @@ class V80Simulation(SimTransport):
 
     def sim_build(self):
         prepare(self.directory)
-        # The same ordered RTL and config as synthesis. The model swaps only the NoC.
+        # Board RTL with the behavioural technology cells and the NoC memory model.
         root = Path(__file__).resolve().parents[1]
-        srcs = [self.directory / "otpu_v80_config.vh", *(root / "rtl" / f for f in T.sources("v80")),
+        srcs = [self.directory / "otpu_v80_config.vh", *(root / "rtl" / f for f in T.sources("v80", family="generic")),
                 rtlsim.TB / "otpu_hbm_model.sv", rtlsim.TB / "tb_v80.sv"]
         return "tb_v80", srcs, {"WORDS": len(self.ch[0]) * self.nch // 4}
 

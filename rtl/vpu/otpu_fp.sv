@@ -600,4 +600,83 @@ package otpu_fp;
     return fp_add(fp_mul(q, t), i2f(e));
   endfunction
 
+  // Stationary operand encodings (QACT / LDA rd). Each floating record replaces da with
+  // ACT_MARK | fmt; every legacy offset is at most 31, so the records are distinguishable.
+  localparam logic [3:0] AF_INT = 0, AF_HALF = 1, AF_BFLOAT = 2, AF_E4M3 = 3, AF_E5M2 = 4;
+  localparam logic [31:0] ACT_MARK = 32'h4f54_0000;
+
+  // Positive normal power of two for a row of OFP8. The largest finite significand is
+  // 1.75 in both formats. Keep both this factor and its reciprocal normal binary32.
+  function automatic f32_t act_scale(input f32_t amax, input logic [3:0] fmt);
+    int scale_exp;
+    if (fmt < AF_E4M3 || amax[30:23] == 0 || amax[30:23] == 255) return F_ONE;
+    scale_exp = int'(amax[30:23]) - ((fmt == AF_E4M3) ? 8 : 15)
+                + int'(amax[22:0] > 23'h600000);
+    if (scale_exp < 1) scale_exp = 1;
+    if (scale_exp > 253) scale_exp = 253;
+    return {1'b0, 8'(scale_exp), 23'd0};
+  endfunction
+
+  // RNE from binary32 to a compact interchange format. The parameters are constant at
+  // each call site. OFP8 uses saturating conversion; binary16 overflows to infinity.
+  function automatic logic [15:0] fp_narrow(input f32_t x, input int eb, fb, input bit finite);
+    int bias, e, shift, inf, largest, signbit, nanval;
+    logic [31:0] sig, q, remn, half;
+    bias = (1 << (eb-1)) - 1;
+    inf = ((1 << eb) - 1) << fb;
+    largest = finite ? inf + (1 << fb) - 2 : inf - 1;
+    signbit = int'(x[31]) << (eb+fb);
+    nanval = finite ? largest + 1 : inf + (1 << (fb-1));
+    if (x[30:23] == 255) begin
+      if (x[22:0] != 0) return 16'(nanval);
+      return 16'(signbit | ((eb+fb == 7) ? largest : inf));
+    end
+    if (x[30:23] == 0) return 16'(signbit);
+    e = int'(x[30:23]) - 127 + bias;
+    shift = 23 - fb + ((e <= 0) ? 1-e : 0);
+    if (shift > 24) return 16'(signbit);
+    sig = {8'd0, 1'b1, x[22:0]};
+    q = sig >> shift;
+    half = 32'd1 << (shift-1);
+    remn = sig & ((half << 1) - 1);
+    q = q + 32'(remn > half || (remn == half && q[0]));
+    if (e > 0) q = q + (32'(e-1) << fb);
+    if (q > 32'(largest)) q = (eb+fb == 7) ? largest : inf;
+    return 16'(signbit | q);
+  endfunction
+
+  function automatic logic [15:0] act_pack(input f32_t x, input logic [3:0] fmt);
+    case (fmt)
+      AF_HALF:   return fp_narrow(x, 5, 10, 1'b0);
+      AF_BFLOAT: return fp_narrow(x, 8, 7, 1'b0);
+      AF_E4M3:   return fp_narrow(x, 4, 3, 1'b1);
+      default:   return fp_narrow(x, 5, 2, 1'b0);
+    endcase
+  endfunction
+
+  function automatic f32_t fp_widen(input logic [15:0] raw, input int eb, fb, input bit finite);
+    int expmask, bias, expn, frac, leading;
+    logic signbit;
+    expmask = (1 << eb)-1;
+    bias = expmask >> 1;
+    expn = (int'(raw) >> fb) & expmask;
+    frac = int'(raw) & ((1 << fb)-1);
+    signbit = raw[eb+fb];
+    if (expn == expmask && (!finite || frac == (1 << fb)-1))
+      return (frac != 0) ? F_NAN : {signbit, 8'hff, 23'd0};
+    if (expn != 0) return {signbit, 8'(expn-bias+127), 23'(frac << (23-fb))};
+    if (frac == 0) return {signbit, 31'd0};
+    leading = 0;
+    for (int i = 0; i < fb; i++) if (frac[i]) leading = i;
+    return {signbit, 8'(128-bias-fb+leading), 23'(frac << (23-leading))};
+  endfunction
+
+  function automatic f32_t act_unpack(input logic [15:0] value, input logic [3:0] fmt);
+    case (fmt)
+      AF_HALF:   return fp_widen(value, 5, 10, 1'b0);
+      AF_BFLOAT: return {value, 16'd0};
+      AF_E4M3:   return fp_widen(value, 4, 3, 1'b1);
+      default:   return fp_widen(value, 5, 2, 1'b0);
+    endcase
+  endfunction
 endpackage

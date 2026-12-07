@@ -103,6 +103,7 @@ module otpu_dma
   parameter bit ST16S = 1'b0,                         // with ST16: STREAM's flags ST16R / ST16W
                                                       //   (one side alone 16-bit; Config.ST16S)
   parameter int AW    = 32,                           // DRAM byte address bits (otpu_seq AW)
+  parameter bit ACTFMT = 1'b0,                         // typed QACT ST byte planes
   parameter bit LDA   = 1'b0,                         // LDA: DRAM -> ACT RAM (above)
   parameter int ALANES = 16,                          // ... its ACT write's bytes (otpu_actram LANES)
   parameter int WA    = waw(AW)                       // port B's word address bits (derived)
@@ -156,6 +157,7 @@ module otpu_dma
   // into otpu_actram's DMA port (d_*)
   input  logic                    act_busy,
   output logic [ALANES-1:0]       act_we,
+  output logic                    act_high,
   output logic [7:0]              act_row,
   output logic [31:0]             act_idx,
   output logic [ALANES-1:0][7:0]  act_data,
@@ -210,7 +212,7 @@ module otpu_dma
     d.a = WA'(AW'(cmd_a(c, 1)) >> 2);
     d.n = (c.op == OP_WAITW) ? 32'd1 : c.w3;     // WAITW: one word (w3 is its reference)
     if (LDA && c.op == OP_LDA)                     // LDA: a row's bytes and records
-      d.n = (c.w2[7:0] == 0) ? '0 : ((32'(c.w2[31:16]) * D) >> 2) + (32'(c.w2[31:16]) << 1);
+      d.n = (c.w2[7:0] == 0) ? '0 : (((32'(c.w2[31:16]) * D) >> 2) << (ACTFMT && act_wide(c.lg))) + (32'(c.w2[31:16]) << 1);
     ow = d.a % W;
     oc = d.a % CW;
     d.e = d.a + d.n;
@@ -343,7 +345,7 @@ module otpu_dma
   logic          is_la, la_rec, la_dr, rq_la;
   logic [3:0]    la_ph;
   logic [7:0]    la_r, lq_r, la_rl, lq_rl, la_ab, la_ar;
-  logic [15:0]   la_nw, lq_nw, la_ns, la_sc, la_nbs;
+  logic [15:0]   la_nw, lq_nw, la_ns, la_sc, la_nbs, la_plane;
   logic [WA-1:0] la_rs, lq_rs, la_nx, lq_nx;
   logic [2:0]    aq_n;
   wire [31:0]    lq_nc = (32'(lq_nw) + 32'(lq_nx % CW) + (CW - 1)) >> CWL;
@@ -1087,7 +1089,7 @@ module otpu_dma
     localparam int AWD = ALANES / 4;                        // words an ACT byte write
     localparam int AQL = $clog2(AQD);
     typedef struct packed {
-      logic                rec;
+      logic                rec, high;
       logic [7:0]          row;
       logic [31:0]         idx;
       logic [ALANES-1:0]   we;
@@ -1118,7 +1120,9 @@ module otpu_dma
         ae.we[0] = la_m1[2 * la_ph1];
         ae.d[63:0] = {dv_seg[2 * la_ph1 + 1], dv_seg[2 * la_ph1]};
       end else begin
-        ae.idx = 32'(la_ab) * D + 32'(la_sc1) * (4 * W) + 32'(la_ph1) * ALANES;
+        ae.high = ACTFMT && la_sc1 >= la_plane;
+        ae.idx = 32'(la_ab) * D + 32'(ae.high ? (la_sc1 - la_plane) : la_sc1) * (4 * W)
+                 + 32'(la_ph1) * ALANES;
         for (int l = 0; l < ALANES; l++) begin
           ae.we[l] = la_m1[AWD * la_ph1 + l / 4];
           ae.d[8 * l +: 8] = dv_seg[AWD * la_ph1 + l / 4][8 * (l % 4) +: 8];
@@ -1140,6 +1144,7 @@ module otpu_dma
       end
     always_comb begin
       act_we = (aq_pop && !ah.rec) ? ah.we : '0;
+      act_high = ah.high;
       act_row = ah.row;
       act_idx = ah.idx;
       act_data = ah.d;
@@ -1155,7 +1160,7 @@ module otpu_dma
 `endif
   end else begin : g_nla
     always_comb begin
-      act_we = '0; act_row = '0; act_idx = '0; act_data = '0;
+      act_high = 1'b0; act_we = '0; act_row = '0; act_idx = '0; act_data = '0;
       asc_we = 1'b0; asc_row = '0; asc_blk = '0; asc_data = '0;
       aq_n = '0;
     end
@@ -1312,7 +1317,8 @@ module otpu_dma
       la_ar <= gc.w4[7:0];
       la_nw <= 16'(gd.n);
       la_ns <= 16'((gd.n + (W - 1)) >> SWL);
-      la_nbs <= 16'(32'(gc.w2[31:16]) * SPC);
+      la_plane <= 16'(32'(gc.w2[31:16]) * SPC);
+      la_nbs <= 16'(32'(gc.w2[31:16]) * SPC) << (ACTFMT && act_wide(gc.lg));
       la_rs <= WA'(gc.w3 >> 2);
     end
   end

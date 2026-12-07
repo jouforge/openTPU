@@ -86,7 +86,7 @@ DEFAULT = 0x0111_0111 | (VMASK << 32)  # a pc never reached: every unit's last, 
 FOLLOW = 1 << 28                  # the counts' word: a VOP follows the GATHER its k_4 names
 FOLLOWS = (I.V_RSUM, I.V_RSSQ, I.V_RMAX, I.V_ARGMAX)    # the functions that may (A alone)
 UNIT = {I.LD: U_DMA, I.ST: U_DMA, I.DSTEP: U_DMA, I.STREAM: U_DMA, I.WAITW: U_DMA,
-        I.LDA: U_DMA, I.MM: U_MXU, I.QACT: U_Q, I.QST: U_Q, I.VOP: U_VPU,
+        I.LDA: U_DMA, I.MM: U_MXU, I.MMF: U_MXU, I.QACT: U_Q, I.QST: U_Q, I.VOP: U_VPU,
         I.BAR: U_COLL, I.GATHER: U_COLL, I.RLD: U_COLL}
 WUNIT = (U_DMA, U_MXU, U_Q, U_VPU, U_COLL, U_DMA, U_Q)
 DEPTH = tuple(VMAX if u == U_VPU else KMAX for u in range(NUNITS))   # history per unit (window 16)
@@ -254,7 +254,7 @@ def footprint(ins: I.Instr, R, D: int = 128, S: int = 1, aw: int = 32) -> Fp:
             rd.append(mk(SP_TMEM, w[1], cols << (2 if fl & I.F_DQKB else 1)))
             rd.append(mk(SP_TMEM, w[2], rows))
             rd.append(mk(SP_TMEM, w[4], c[6] + (2 if fl & I.F_DPAIR else 1)))
-    elif op == I.MM:
+    elif op in (I.MM, I.MMF):
         n, kb, k0, m = c[3] & 0xFFFF, (c[3] >> 16) & 0xFF, c[3] >> 24, (c[5] >> 16) & 0xFF
         lg = ins.rd                    # groups of 2^lg rows (docs/isa.md "Weight groups")
         if n and kb and m:
@@ -265,9 +265,10 @@ def footprint(ins: I.Instr, R, D: int = 128, S: int = 1, aw: int = 32) -> Fp:
             srs = c[6] & (1 << I.MM_HLD) - 1 if spl else c[6]
             p0, p1 = _p((n - 1) >> lg, c[4]), _p((n - 1) >> lg, srs)
             p2, p3 = _p(m - 1, c[5] & 0xFFFF), _p(m, c[5] & 0xFFFF)
+            wide = op == I.MMF and (fl >> I.WF_SHIFT & 7) in (I.WHALF, I.WBF)
             for h in (0, hld) if spl else (0,):
                 rd.append(mk(SP_DRAM, _add(w[0], h, aw) if h else w[0],
-                             p0 + (((1 if spl else kb) * D) << lg)))
+                             p0 + (((1 if spl else kb) * D) << (lg + int(wide)))))
             if not fl & I.F_UNIT:
                 # a scale row's bytes up to block k0 + KB's (MX, docs/isa.md "Weight formats"):
                 # RSC Sw; int8x Sw and a byte a block; NVFP4 Sw, three reserved words and 8
@@ -290,7 +291,7 @@ def footprint(ins: I.Instr, R, D: int = 128, S: int = 1, aw: int = 32) -> Fp:
         if rows and kb:
             rd.append(mk(SP_TMEM, w[0], _p(rows - 1, c[5] if st else c[2]) + kb * D))
             if st:
-                wr.append(mk(SP_DRAM, w[2], _p(rows - 1, c[6]) + I.qrow_bytes(kb, D)))
+                wr.append(mk(SP_DRAM, w[2], _p(rows - 1, c[6]) + I.qrow_bytes(kb, D, ins.rd)))
             if fl & I.F_CSCALE:
                 rd.append(mk(SP_TMEM, w[3], kb * D))
             if fl & I.F_RSCALE:
@@ -300,7 +301,7 @@ def footprint(ins: I.Instr, R, D: int = 128, S: int = 1, aw: int = 32) -> Fp:
     elif op == I.LDA:
         rows, kb = c[1] & 0xFF, c[1] >> 16
         if rows and kb:                         # (QACT ST's rows, w3 apart, into ACT RAM)
-            rd.append(mk(SP_DRAM, w[0], _p(rows - 1, c[2]) + I.qrow_bytes(kb, D)))
+            rd.append(mk(SP_DRAM, w[0], _p(rows - 1, c[2]) + I.qrow_bytes(kb, D, ins.rd)))
             ab = (c[1] >> 8) & 0xFF
             wr.append(mk(SP_ACT, (ab, ab), kb))
     elif op == I.QST and fl & I.F_QGRP:
@@ -528,7 +529,7 @@ class _Pass:
         km = self.kmin[pc]
         for j in range(NW):
             uj = WUNIT[j]
-            if (j >= NUNITS and op != I.MM) or uj == u or uj == U_VPU:
+            if (j >= NUNITS and op not in (I.MM, I.MMF)) or uj == u or uj == U_VPU:
                 continue
             for i, e in enumerate(st.H[uj]):
                 if i + 1 >= km[j]:
@@ -689,7 +690,7 @@ class _MemoPass(_Pass):
         fp = footprint(ins, st.R, self.D, self.S, self.aw)
         lid, dfp = self.proj(fp)
         self.seen[pc] = True
-        mm = op == I.MM
+        mm = op in (I.MM, I.MMF)
         key = (lid, u, mm, st.HL)
         res = self.memo.get(key)
         if res is None:
@@ -1005,7 +1006,7 @@ class Checker:
                     f"{i + 1}-th last VPU instruction (pc {epc})")
         for j in range(NW):
             uj = WUNIT[j]
-            if (j >= NUNITS and ins.op != I.MM) or uj == u or uj == U_VPU:
+            if (j >= NUNITS and ins.op not in (I.MM, I.MMF)) or uj == u or uj == U_VPU:
                 continue
             for i, (e, epc) in enumerate(self.H[uj]):
                 if conflict(fp, e, dram_only=j >= NUNITS):

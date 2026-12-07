@@ -207,6 +207,7 @@ module otpu_quant
   parameter int SWW   = 1,                  // DRAM port A's words: QST pass 1's 4 SWW bytes (above)
   parameter bit QSTB  = 1'b0,               // QST rows (ROW) through the row buffer (above)
   parameter bit QSTHL = 1'b0,               // QST HL: a GRP ROW QST's hi and lo from one read (above)
+  parameter bit ACTFMT = 1'b0,              // typed QACT payloads
   parameter bit QONCE = 1'b0,               // QACT flag ST: the rows' bytes and records to DRAM too (above)
   parameter int WG    = 1,                  // QST GRP's rows a group (above; 1: no QST GRP)
   parameter bit CHASH = 1'b0,               // ... its chunks' lanes in the channel hash's order
@@ -240,6 +241,8 @@ module otpu_quant
   output logic [7:0]              act_row,
   output logic [31:0]             act_idx,
   output logic [LANES*PW-1:0][7:0] act_data,
+  output logic [LANES*PW-1:0][7:0] act_high,  // upper bytes of binary16 and bfloat16
+  output logic                    act_wide_we,
   output logic                    act_dup,    // QACT DUP: also rows act_row + act_off
   output logic [7:0]              act_off,
   output logic                    asc_we,
@@ -302,6 +305,7 @@ module otpu_quant
   // ------------------------------------------------------------------ command
   logic        busy, is_st, rowm, csf, rsf, ackw, dup;
   logic        lom;                        // SPLIT: the instruction's flag LO
+  logic [3:0]  afmt;
   logic        stm;                        // QONCE: QACT's flag ST
   logic        hlm;                        // HL: the instruction's flag HL (QSTHL: QST's w5 bit31)
   localparam bit HLA = QHL || QSTHL;         // (either HL: a buffered chunk popped twice)
@@ -852,6 +856,12 @@ module otpu_quant
       wq.baddr = (QSTB && mb2.v) ? mb_baddr : mp_baddr;
       wq.fin = m.glast;
       wq.sc = (lom || m_hl) ? sc_lo(sc_q[m.row[1:0]]) : sc_q[m.row[1:0]];
+      if (ACTFMT && afmt != AF_INT) begin
+        wq.sc = act_scale(amx_q[m.row[1:0]], afmt);
+        wq.da = ACT_MARK | 32'(afmt);
+        for (int l = 0; l < QW; l++)
+          winv[l] = {1'b0, (8'd254 - wq.sc[30:23]), 23'd0};
+      end
     end
   end
   // the writer's selection registered in front of the multipliers
@@ -899,10 +909,23 @@ module otpu_quant
     q.st = |(m & ~(24'hFF_FFFF << k));          // |m[k-1:0]
     return q;
   endfunction
-  logic [QW-1:0][7:0] qb;
+  logic [QW-1:0][7:0] qb, act_low;
+  assign act_wide_we = ACTFMT && act_wide(afmt);
   for (genvar l = 0; l < QW; l++) begin : g_q
     f32_t p;
     otpu_fmul #(.LAT(LM)) u_q (.clk, .en, .a(wx_r[l]), .b(winv_r[l]), .y(p));
+    if (ACTFMT) begin : g_float
+      logic [15:0] code, code_r;
+      always_ff @(posedge clk) if (en) begin
+        code <= act_pack(p, afmt);
+        code_r <= code;
+      end
+      assign act_low[l] = (afmt == AF_INT) ? qb[l] : code_r[7:0];
+      assign act_high[l] = code_r[15:8];
+    end else begin : g_int
+      assign act_low[l] = qb[l];
+      assign act_high[l] = '0;
+    end
     if (SPLIT) begin : g_lo
       lo_mid_t lm;
       always_ff @(posedge clk) if (en) begin
@@ -960,13 +983,33 @@ module otpu_quant
   wire            q_rf_nz = QONCE && (qrw != qrr);
   wire [AW-1:0]   qbase = (wqd.row == qlr) ? qrb : qrn;
   wire            q_bw = QONCE && stm && busy && !ackw && wqd.v && !wqd.st;  // a byte write waits
-  assign a_hold = q_bw && wqd.sw && (qrw - qrr) >= (QRL+1)'(QREC - 1);    // ... and a full FIFO
+  logic           high_v;
+  logic [WA-1:0]  high_addr;
+  logic [32*SWW-1:0] high_data;
+  logic [4*SWW-1:0] high_be;
+  assign a_hold = high_v || (q_bw && wqd.sw && (qrw - qrr) >= (QRL+1)'(QREC - 1));    // ... and a full FIFO
   wire            q_push = q_bw && wqd.sw && gnt;
-  wire            q_pop = q_rf_nz && (!q_bw || a_hold) && a_rdy;
+  wire            q_pop = q_rf_nz && !high_v && (!q_bw || a_hold) && a_rdy;
+  if (QONCE && ACTFMT) begin : g_high
+    always_ff @(posedge clk) begin
+      if (rst || (high_v && a_rdy)) high_v <= 1'b0;
+      else if (q_bw && gnt && act_wide_we) high_v <= 1'b1;
+      if (q_bw && gnt && act_wide_we) begin
+        high_addr <= WA'((qbase + qkbd + AW'(wqd.idx - qabd)) >> 2);
+        high_data <= act_high;
+        for (int l = 0; l < QSW; l++) high_be[l] <= wqd.mask[(l / LANES) * LANES];
+      end
+    end
+  end else begin : g_nhigh
+    assign high_v = 1'b0;
+    assign high_addr = '0;
+    assign high_data = '0;
+    assign high_be = '0;
+  end
   if (QONCE) begin : g_qo
     (* ram_style = "distributed" *) logic [WA+63:0] qrf [QREC];
     always_comb
-      q_ent = {WA'((qbase + qkbd + AW'({wqd.blk - 16'(ab), 3'b000})) >> 2), wqd.da, wqd.sc};
+      q_ent = {WA'((qbase + (qkbd << act_wide_we) + AW'({wqd.blk - 16'(ab), 3'b000})) >> 2), wqd.da, wqd.sc};
     always_ff @(posedge clk) if (q_push) qrf[qrw[QRL-1:0]] <= q_ent;
     assign q_head = qrf[qrr[QRL-1:0]];
     assign q_rwd = {(SWW / 2){q_head[63:0]}};
@@ -1051,7 +1094,7 @@ module otpu_quant
         act_idx = wqd.idx & ~32'(QW - 1);
         for (int l = 0; l < QW; l++) begin
           act_we[l] = wqd.mask[(l / LANES) * LANES];
-          act_data[l] = qb[l];
+          act_data[l] = act_low[l];
         end
         if (wqd.sw) begin
           asc_we = 1'b1;
@@ -1064,7 +1107,7 @@ module otpu_quant
           a_we = 1'b1;
           a_addr = WA'((qbase + AW'(wqd.idx - qabd)) >> 2);
           for (int l = 0; l < QSW; l++) begin
-            a_wdata[8*l +: 8] = qb[l];
+            a_wdata[8*l +: 8] = act_low[l];
             a_be[l] = wqd.mask[(l / LANES) * LANES];
           end
         end
@@ -1086,6 +1129,13 @@ module otpu_quant
     end
     if (!gnt) begin
       act_we = '0; asc_we = 1'b0; a_req = 1'b0; a_we = 1'b0;
+    end
+    if (high_v && a_rdy) begin
+      a_req = 1'b1;
+      a_we = 1'b1;
+      a_addr = high_addr;
+      a_wdata = high_data;
+      a_be = high_be;
     end
     if (q_pop) begin                              // QONCE ST: a record (q_rw*)
       a_req = 1'b1;
@@ -1140,7 +1190,7 @@ module otpu_quant
       mb0 <= '0;
       sb0 <= 1'b0;
       hb0 <= 1'b0;
-      if (wr_idle && !q_rf_nz) begin
+      if (wr_idle && !q_rf_nz && !high_v) begin
         ackw <= 1'b0;
         busy <= 1'b0;
         done_w <= 1'b1;
@@ -1154,6 +1204,7 @@ module otpu_quant
       kb = qst ? cmd.w4[31:16] : cmd.w2[31:16];
       nw = (32'(kb) + 32'd3) >> 2;                // d words of a scale row
       is_st <= qst;
+      afmt <= (ACTFMT && !qst) ? cmd.lg : AF_INT;
       rowm  <= cmd.flags[0];
       csf   <= !qst && cmd.flags[1];
       // (QST at SWW > 1: Q2's reads, wsw's lanes LANES.., from the row's address + LANES)

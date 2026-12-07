@@ -105,12 +105,13 @@ def store(desc: Tensor, value) -> None:
 
 
 def quantize(x: Tile, free: bool = False, rscale: Tile | None = None,
-             cscale: Tile | None = None, lo: bool = False, hl: bool = False, store=None):
+             cscale: Tile | None = None, lo: bool = False, hl: bool = False, store=None, afmt="int8"):
     """Quantize rows of `x` into ACT RAM once, to reuse as the stationary operand of dot().
 
     `quantize(a * v[None, :])` on an unnamed product fuses the column scaling into the
     quantizer (QACT CSCALE): no separate vector pass. free: the operand does not keep `x`
     alive (only its shape), so its TMEM can be reused while the operand stays in ACT RAM.
+    afmt selects int8, fp16, bf16, e4m3 or e5m2. Floating formats require Config.ACTFMT.
     rscale / cscale: quantize (x * rscale[:, None]) * cscale[None, :] in the quantizer (QACT
     RSCALE / CSCALE; RMSNorm's x * r * gamma) without tracing the products.
     lo (Config.SPLITQ: QACT flag LO): the split's lo part, the int8 of what quantize(x) leaves
@@ -122,14 +123,14 @@ def quantize(x: Tile, free: bool = False, rscale: Tile | None = None,
     also to DRAM, row r at the byte address base + r * stride, for act_load.
     """
     temp = unnamed(sys.getrefcount(x), TEMP_RC_FN, x)
-    return current().quantize(x, temp, free, rscale, cscale, lo, hl, store)
+    return current().quantize(x, temp, free, rscale, cscale, lo, hl, store, afmt)
 
 
-def stationary(rows: int, cols: int) -> Stationary:
+def stationary(rows: int, cols: int, afmt="int8") -> Stationary:
     """ACT RAM for a stationary operand of [rows, cols], filled by quantize_into in parts of
     whole D blocks (each part's QACT gives its blocks the bytes and scales a quantize of the
     whole tile would)."""
-    return current().stationary(rows, cols)
+    return current().stationary(rows, cols, afmt)
 
 
 def quantize_into(st: Stationary, x: Tile, col: int, cscale: Tile | None = None,

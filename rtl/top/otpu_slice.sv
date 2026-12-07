@@ -119,6 +119,8 @@ module otpu_slice
                                       //   (otpu_se_eng; 0: the VPU's engine; docs/se_engine.md)
   parameter int DMA_DEPTH  = 128,     // otpu_dma DEPTH: the LD chunk buffer, a DSTEP's read-ahead
   parameter int DMA_LDQ    = 1,       // otpu_dma LDQ: 2, an LD's DRAM reads under the command before it
+  parameter bit ACTFMT     = 1'b0,      // typed stationary blocks
+  parameter bit MXU_DOT3   = 1'b0,      // grouped columns use three-term dot products
   parameter int MXU_PUMP   = 0,       // the MXU's array pumped on clk_f (otpu_mxu PUMP)
   parameter int VPU_FSUM   = 0,       // otpu_vpu FSUM: EXP2SUB's fused row sums (Config.FSUM)
   parameter int VPU_SIG    = 0,       // otpu_vpu VSIG: VOP SIGMOID / SILU (Config.VSIG)
@@ -356,7 +358,7 @@ module otpu_slice
              .WIN(WIN), .STREAMS(HAS_SS), .WG(WG), .WAITC(SEQ_WC), .STYLE(IMEM_STYLE),
              .WSTYLE(IMEM_WC_STYLE),
              .DSTEP2(DSTEP2 && HAS_SS), .FOLLOW(FOL), .QB(QB), .AW(AW),
-             .ICACHE(ICACHE), .IC_LINES(IC_LINES), .IC_PF(IC_PF), .QONCE(QONCE)) u_seq (
+             .ICACHE(ICACHE), .IC_LINES(IC_LINES), .IC_PF(IC_PF), .QONCE(QONCE), .ACTFMT(ACTFMT)) u_seq (
     .clk, .rst(srst), .ucmd(ucmd_s), .ustart(ustart_s), .urel, .ufol(ufol_s), .urdy(urdy_s),
     .udone(udone_s),
     .halted(sq_halted), .error(sq_err),
@@ -572,8 +574,8 @@ module otpu_slice
 
   // ---- ACT RAM
   logic [ULANES*QUANT_PW-1:0]      act_we;     // (the quantizer's writer: ULANES x QUANT_PW lanes)
-  logic [ULANES*QUANT_PW-1:0][7:0] act_data;
-  logic                   asc_we;
+  logic [ULANES*QUANT_PW-1:0][7:0] act_data, act_high;
+  logic                   asc_we, act_wide_we, la_high;
   logic [7:0]             act_row, asc_row, act_off;
   logic                   act_dup;
   logic [31:0]            act_idx;
@@ -583,7 +585,7 @@ module otpu_slice
   logic [7:0]             act_rgrp;
   logic [MCOLS-1:0]       act_ren;       // per column (otpu_mxu: the MM's columns)
   logic                   mxu_pop;       // the MXU consumes a block this cycle (its ACT read)
-  logic [MCOLS*D*8-1:0]   act_rdata;
+  logic [MCOLS*D*8-1:0]   act_rdata, act_rhigh;
   logic [MCOLS*64-1:0]    act_rscale;
   // QONCE: the DMA's LDA writes (otpu_actram DPORT), taken while the quantizer has no write at its
   // write stage (q_actwv)
@@ -602,10 +604,23 @@ module otpu_slice
     .clk, .rst(rst_mem), .we(act_we), .w_row(act_row), .w_idx(act_idx), .w_data(act_data),
     .w_dup(act_dup), .w_off(act_off), .swe(asc_we),
     .s_row(asc_row), .s_blk(asc_blk), .s_data(asc_data),
-    .d_we(la_we), .d_row(la_row), .d_idx(la_idx), .d_data(la_data), .d_swe(la_swe),
+    .d_we(la_high ? '0 : la_we), .d_row(la_row), .d_idx(la_idx), .d_data(la_data), .d_swe(la_swe),
     .d_srow(la_srow), .d_sblk(la_sblk), .d_sdata(la_sdata), .ren(act_ren), .r_use(mxu_pop), .r_blk(act_rblk),
     .r_blk2(act_rblk2), .r_hi(act_rhi), .r_grp(act_rgrp),
     .r_data(act_rdata), .r_scale(act_rscale));
+  if (ACTFMT) begin : g_act_high
+    otpu_actram #(.D(D), .MCOLS(MCOLS), .ROWS(ACT_ROWS), .BLOCKS(ACT_BLOCKS),
+                  .LANES(ULANES * QUANT_PW), .UCOLS(ACT_UCOLS), .ASK(ACT_ASK), .DPORT(QONCE)) u_act (
+      .clk, .rst(rst_mem), .we(act_wide_we ? act_we : '0), .w_row(act_row), .w_idx(act_idx),
+      .w_data(act_high), .w_dup(act_dup), .w_off(act_off),
+      .swe(1'b0), .s_row('0), .s_blk('0), .s_data('0),
+      .d_we(la_high ? la_we : '0), .d_row(la_row), .d_idx(la_idx), .d_data(la_data),
+      .d_swe(1'b0), .d_srow('0), .d_sblk('0), .d_sdata('0),
+      .ren(act_ren), .r_use(mxu_pop), .r_blk(act_rblk), .r_blk2(act_rblk2), .r_hi(act_rhi),
+      .r_grp(act_rgrp), .r_data(act_rhigh), .r_scale());
+  end else begin : g_act_byte
+    assign act_rhigh = '0;
+  end
 
   // ---- units
   logic [NG-1:0] gnt;
@@ -696,7 +711,7 @@ module otpu_slice
 
   otpu_dma #(.D(D), .LANES(LANES), .DEPTH(DMA_DEPTH), .LDQ(DMA_LDQ), .HAS_DSTEP(HAS_SS), .SR(SR),
              .DSTEP2(DSTEP2 && HAS_SS), .ST16(HAS_SS ? ST16 : 0), .ST16S(ST16S), .AW(AW),
-             .LDA(QONCE), .ALANES(ULANES * QUANT_PW)) u_dma (
+             .LDA(QONCE), .ACTFMT(ACTFMT), .ALANES(ULANES * QUANT_PW)) u_dma (
     .clk, .rst(rst_dma), .start(ustart[U_DMA]), .cmd(ucmd[U_DMA]), .rdy(r_dma), .done(d_dma),
     .err(dma_err), .ww_held(a_inval),
     .b_req(dma_breq), .b_gnt(b_rdy_i && !ic_req), .b_we(dma_bwe), .b_wmask(dma_bwmask),
@@ -707,31 +722,86 @@ module otpu_slice
     .t_wen(dma_wen), .t_waddr(dma_waddr), .t_wdata(dma_wdata),
     .ss_req, .ss_gnt, .ss_cfg, .ss_pe, .ss_in_v, .ss_in_d, .ss_fk, .ss_fi, .ss_fd,
     .ss_y_v, .ss_y_d, .ss_o_v, .ss_o_d,
-    .act_busy(q_actwv), .act_we(la_we), .act_row(la_row), .act_idx(la_idx), .act_data(la_data),
+    .act_busy(q_actwv), .act_we(la_we), .act_high(la_high), .act_row(la_row), .act_idx(la_idx), .act_data(la_data),
     .asc_we(la_swe), .asc_row(la_srow), .asc_blk(la_sblk), .asc_data(la_sdata));
+
+  cmd_t mx_cmd;
+  logic mx_start, mx_go, mx_rdy, mx_done, fp_busy;
+  logic [15:0] int_blk;
+  logic [7:0] int_grp;
+  logic [MCOLS-1:0] int_ren, int_hi;
+  assign act_rhi = fp_busy ? '0 : int_hi;
+  logic int_breq;
+  logic [WA-1:0] int_baddr;
+  logic [ULANES-1:0] int_tre, int_twe;
+  logic [ULANES-1:0][31:0] int_rad, int_wad, int_wd;
+  logic [LANES-1:0] int_rben;
+  logic [LANES-1:0][31:0] int_rbad;
+  if (ACTFMT) begin : g_mxf
+    logic fp_start, fp_done, fp_breq, fp_re, fp_we;
+    logic [15:0] fp_blk;
+    logic [7:0] fp_grp;
+    logic [MCOLS-1:0] fp_ren;
+    logic [WA-1:0] fp_baddr;
+    logic [31:0] fp_addr, fp_data;
+    otpu_mx_issue #(.QD(MXU_QD)) u_issue (
+      .clk, .rst(rst_mxu), .start(ustart[U_MXU]), .go(urel), .cmd(ucmd[U_MXU]),
+      .rdy(r_mxu), .done(d_mxu), .head(mx_cmd), .int_start(mx_start), .int_go(mx_go),
+      .fp_start, .fp_busy, .int_rdy(mx_rdy), .int_done(mx_done), .fp_done);
+    otpu_mxf #(.D(D), .MCOLS(MCOLS), .WG(WG), .AW(AW), .ASK(ACT_ASK), .CHASH(CHASH)) u_fp (
+      .clk, .rst(rst_mxu), .start(fp_start), .cmd(mx_cmd), .done(fp_done),
+      .act_blk(fp_blk), .act_grp(fp_grp), .act_ren(fp_ren), .act_low(act_rdata),
+      .act_high(act_rhigh), .act_scale(act_rscale), .b_req(fp_breq), .b_addr(fp_baddr),
+      .b_gnt(mxu_bgnt), .b_rvalid(b_rvalid_i && !b_rtag_i), .b_rdata(b_rdata_i),
+      .t_re(fp_re), .t_we(fp_we), .t_addr(fp_addr), .t_data(fp_data),
+      .t_take(r_en[P_MXU][0]), .t_lost(tm_lost[P_MXU]), .t_gnt(gnt[G_MXU]), .t_q(r_data[P_MXU][0]));
+    assign act_rblk = fp_busy ? fp_blk : int_blk;
+    assign act_rgrp = fp_busy ? fp_grp : int_grp;
+    assign act_ren = fp_busy ? fp_ren : int_ren;
+    assign mxu_breq = fp_busy ? fp_breq : int_breq;
+    assign mxu_baddr = fp_busy ? fp_baddr : int_baddr;
+    assign mxu_ren = fp_busy ? ULANES'(fp_re) : int_tre;
+    assign mxu_raddr = fp_busy ? (ULANES*32)'(fp_addr) : int_rad;
+    assign mxu_wen = fp_busy ? ULANES'(fp_we) : int_twe;
+    assign mxu_waddr = fp_busy ? (ULANES*32)'(fp_addr) : int_wad;
+    assign mxu_wdata = fp_busy ? (ULANES*32)'(fp_data) : int_wd;
+    for (genvar b = 0; b < LANES; b++) begin : g_bank
+      assign rq_b[P_MXU][b] = fp_busy ? fp_re && (fp_addr % LANES == b) : int_rben[b];
+      assign r_bad[P_MXU][b] = fp_busy ? fp_addr : int_rbad[b];
+    end
+  end else begin : g_mxi
+    assign mx_cmd = ucmd[U_MXU];
+    assign mx_start = ustart[U_MXU], mx_go = urel, r_mxu = mx_rdy, d_mxu = mx_done;
+    assign fp_busy = 1'b0;
+    assign act_rblk = int_blk, act_rgrp = int_grp, act_ren = int_ren;
+    assign mxu_breq = int_breq, mxu_baddr = int_baddr;
+    assign mxu_ren = int_tre, mxu_raddr = int_rad;
+    assign mxu_wen = int_twe, mxu_waddr = int_wad, mxu_wdata = int_wd;
+    assign rq_b[P_MXU] = int_rben, r_bad[P_MXU] = int_rbad;
+  end
 
   otpu_mxu #(.D(D), .MCOLS(MCOLS), .ROWS(ACT_ROWS), .DEPTH(FIFO_DEPTH), .LANES(ULANES), .IMPL(MXU_IMPL),
              .CL(MXU_CL), .E(MXU_E), .QD(MXU_QD), .WG(WG), .AB((WG > 1) ? CB : 32), .TQ(MXU_TQ), .SID(SID),
              .RF_STYLE(MXU_RF_STYLE), .FIFO_STYLE(MXU_FIFO_STYLE), .WASK(MXU_WASK),
-             .RF_ROWS(MXU_RF_ROWS), .BRAW(MXU_BRAW), .AASK(MXU_AASK), .PUMP(MXU_PUMP != 0),
+             .RF_ROWS(MXU_RF_ROWS), .BRAW(MXU_BRAW), .AASK(MXU_AASK), .DOT3(MXU_DOT3), .PUMP(MXU_PUMP != 0),
              .XPOST(XPOST), .QB(XQB),
              .CHASH(CHASH), .KT(KT), .SPL(MXU_SPL != 0),
              .TLANES(LANES), .DAW(AW)) u_mxu (
-    .clk, .clk_f, .rst(rst_mxu), .start(ustart[U_MXU]), .go(urel), .cmd(ucmd[U_MXU]), .rdy(r_mxu), .done(d_mxu),
+    .clk, .clk_f, .rst(rst_mxu), .start(mx_start), .go(mx_go), .cmd(mx_cmd), .rdy(mx_rdy), .done(mx_done),
     .computing(mxu_pop), .pf_level(mxu_level), .pf_starve(mxu_starve), .pf_block(mxu_block),
     .pf_u(mxu_u), .pf_uv(mxu_uv),
-    .act_blk(act_rblk), .act_blk2(act_rblk2), .act_hi(act_rhi), .act_grp(act_rgrp), .act_ren, .act_data(act_rdata), .act_scale(act_rscale),
+    .act_blk(int_blk), .act_blk2(act_rblk2), .act_hi(int_hi), .act_grp(int_grp), .act_ren(int_ren), .act_data(act_rdata), .act_scale(act_rscale),
     .a_req(mxu_areq), .a_addr(mxu_aaddr), .a_gnt(mxu_agnt), .a_rvalid, .a_rdata,
-    .b_req(mxu_breq), .b_addr(mxu_baddr), .b_gnt(mxu_bgnt), .b_rvalid(b_rvalid_i && !b_rtag_i),
+    .b_req(int_breq), .b_addr(int_baddr), .b_gnt(mxu_bgnt && !fp_busy), .b_rvalid(b_rvalid_i && !b_rtag_i && !fp_busy),
     .b_rdata(b_rdata_i),
     .w_req(mxu_pwreq), .w_addr(mxu_pwaddr), .w_gnt(WG > 1 && pw_rdy),
     .w_bv((WG > 1) ? pw_bv[WG-1:0] : '0),
     .w_bd(pw_bd[WG*D*8-1:0]),
     .w_slot(pw_slot), .w_one(pw_one), .p_clk, .p_we(p_we[WG-1:0]), .p_q(p_q[WG-1:0]),
     .p_slot(p_slot[WG-1:0]), .p_d(p_d[WG-1:0]), .p_cnt(p_cnt[WG-1:0]),
-    .t_ren(mxu_ren), .t_raddr(mxu_raddr), .t_rdata(r_data[P_MXU][ULANES-1:0]),
-    .t_wen(mxu_wen), .t_waddr(mxu_waddr), .t_wdata(mxu_wdata), .t_gnt(gnt[G_MXU]),
-    .t_lost(tm_lost[P_MXU]), .t_rben(rq_b[P_MXU]), .t_rbad(r_bad[P_MXU]));
+    .t_ren(int_tre), .t_raddr(int_rad), .t_rdata(r_data[P_MXU][ULANES-1:0]),
+    .t_wen(int_twe), .t_waddr(int_wad), .t_wdata(int_wd), .t_gnt(gnt[G_MXU]),
+    .t_lost(tm_lost[P_MXU] && !fp_busy), .t_rben(int_rben), .t_rbad(int_rbad));
 
   // the quantizer's group maxes of a row (MX offsets; not ROW mode): a QACT's 4 KB (KB <=
   // ACT_BLOCKS: the ACT RAM's bound) and a QST's KB (its row in TMEM: KB <= TMEM_WORDS / D), so
@@ -739,13 +809,13 @@ module otpu_slice
   localparam int QG = (4 * ACT_BLOCKS > TMEM_WORDS / D) ? 4 * ACT_BLOCKS : TMEM_WORDS / D;
   localparam int Q_GR = (QG <= 8) ? 8 : (1 << $clog2(QG));
   otpu_quant #(.D(D), .LANES(ULANES), .TLANES(LANES), .GR(Q_GR), .XD(QUANT_XD), .R1(QUANT_R1),
-               .PW(QUANT_PW), .SPLIT(QUANT_SPLIT), .QHL(QUANT_HL), .SWW(QUANT_SWW), .QSTB(QUANT_QSTB), .QSTHL(QUANT_QSTHL), .QONCE(QONCE), .WG(WG), .CHASH(CHASH), .SID(SID), .AW(AW)) u_quant (
+               .PW(QUANT_PW), .SPLIT(QUANT_SPLIT), .QHL(QUANT_HL), .SWW(QUANT_SWW), .QSTB(QUANT_QSTB), .QSTHL(QUANT_QSTHL), .QONCE(QONCE), .ACTFMT(ACTFMT), .WG(WG), .CHASH(CHASH), .SID(SID), .AW(AW)) u_quant (
     .clk, .rst(rst_q), .start(ustart[U_Q]), .cmd(ucmd[U_Q]), .rdy(r_q), .done(d_q), .gnt(gnt[G_Q]),
     .t_ren(q_ren), .t_raddr(q_raddr), .t_rdata(r_data[P_Q][ULANES-1:0]),
     .t_ren2(q_ren2), .t_raddr2(q_raddr2), .t_rdata2(r_data[P_Q2][ULANES-1:0]),
     .t_rben(rq_b[P_Q]), .t_rbad(r_bad[P_Q]), .t_rben2(rq_b[P_Q2]), .t_rbad2(r_bad[P_Q2]),
     .t_ren3(q3_en), .t_raddr3(q3_addr), .t_rdata3(r_data[P_Q3][0]),
-    .act_we, .act_row, .act_idx, .act_data, .act_dup, .act_off, .asc_we, .asc_row, .asc_blk, .asc_data,
+    .act_we, .act_row, .act_idx, .act_data, .act_high, .act_wide_we, .act_dup, .act_off, .asc_we, .asc_row, .asc_blk, .asc_data,
     .a_want(q_awant), .a_hold(q_ahold), .a_rdy(sw_rdy_i), .act_wv(q_actwv), .wr_idle(wr_idle_i),
     .a_req(q_areq), .a_we(q_awe), .a_addr(q_aaddr), .a_wdata(q_awdata), .a_be(q_abe),
     .pf_u(q_u), .pf_frz(q_frz));

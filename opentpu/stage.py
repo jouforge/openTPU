@@ -199,7 +199,7 @@ class Clock:
             s = 4 * w[2] / self.ST_R
             return u, s, self.ST_A, s + self.ST_A
         if op == I.LDA:
-            s = (w[1] & 0xFF) * I.qrow_bytes(w[1] >> 16, cfg.D) / 16
+            s = (w[1] & 0xFF) * I.qrow_bytes(w[1] >> 16, cfg.D, ins.rd) / 16
             return u, s, self.LD_A, max(s, self.LD_A / 2)
         if op == I.VOP:
             rows, cols = w[3] & 0xFFFF, w[3] >> 16
@@ -208,8 +208,12 @@ class Clock:
             s = rows * ch * self.PASSES.get(f, 1) if f not in self.SUMS else \
                 rows * -(-ch // (64 // self.lanes)) * (64 // self.lanes)
             return u, s + 2, 8 + 12 * (f in self.PASSES), s + 2
-        if op == I.MM:
+        if op in (I.MM, I.MMF):
             N, KB, M = w[3] & 0xFFFF, (w[3] >> 16) & 0xFF, max(1, (w[5] >> 16) & 0xFF)
+            if op == I.MMF:
+                # One streamed element per cycle and group of stationary columns.
+                s = N * -(-M // cfg.MCOLS) * KB * cfg.D
+                return u, s, 0, s
             G = -(-N // (1 << ins.rd))
             rows = [2] * (M // 2) + [1] * (M % 2)         # (MXU_PUMP's passes)
             s = G * sum(max(KB, r) for r in rows)

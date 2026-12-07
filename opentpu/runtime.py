@@ -46,8 +46,8 @@ class Weight:
             raise ValueError("Weight must be 2-D [N, K]")
         if shard not in (None, 0, 1):
             raise ValueError("Weight shard must be None, 0 (rows) or 1 (columns)")
-        if fmt not in Q.MXU_FORMATS:
-            raise ValueError(f"Weight fmt must be one of {Q.MXU_FORMATS}")
+        if fmt not in Q.MXU_FORMATS + Q.FP_FORMATS:
+            raise ValueError(f"Weight fmt must be one of {Q.MXU_FORMATS + Q.FP_FORMATS}")
         self.array, self.shard, self.fmt = a, shard, fmt
 
 
@@ -134,6 +134,8 @@ def place(cfg: Config, args: dict, weights_at: int | None = None) -> tuple[_Dram
             for s in range(S):
                 bound[s][name] = _tensor(addr, a.shape, a)
         elif isinstance(a, Weight):
+            if a.fmt not in Q.SCALE_DATA and not cfg.ACTFMT:
+                raise ValueError(f"{a.fmt} weights need ACTFMT")
             N, K = a.array.shape
             if a.shard == 0:
                 if N % S:

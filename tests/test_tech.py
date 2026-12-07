@@ -52,3 +52,24 @@ def test_xilinx7_cells_equal_the_generic_models(tmp_path):
     x7 = _trace(tmp_path, "xilinx7", [model], seeds)
     for s, a, b in zip(seeds, gen, x7):
         assert len(a) == 3984 and a == b, f"seed {s}"
+
+
+@pytest.mark.skipif(shutil.which("xsim") is None, reason="no Vivado simulator")
+@pytest.mark.parametrize(("bench", "passed"), [("tb_dot3", "PASS signed dot3"),
+                                              ("tb_fp_mac", "PASS fp_mac")])
+def test_versal_cells(tmp_path, bench, passed):
+    import os
+
+    vivado = Path(os.environ["XILINX_VIVADO"])
+
+    def run(args):
+        result = subprocess.run(args, cwd=tmp_path, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, timeout=180)
+        assert result.returncode == 0, result.stdout
+        return result.stdout
+
+    run(["xvlog", str(vivado / "data/verilog/src/glbl.v")])
+    run(["xvlog", "-sv", str(ROOT / "rtl/vpu/otpu_fp.sv"),
+         str(ROOT / "rtl/tech/xilinxversal/otpu_tech_dsp.sv"), str(ROOT / f"sim/tech/{bench}.sv")])
+    run(["xelab", "-mt", "4", "-L", "unisims_ver", bench, "glbl", "-s", "cell"])
+    assert passed in run(["xsim", "cell", "-runall"])

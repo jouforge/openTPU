@@ -375,7 +375,9 @@ class QTensor:
         grp_scale_bytes apart; kt: the groups in MM KT's pairs, kt_pair_bytes apart."""
         from . import quant as Q
         rs = Q.kt_pair_bytes(k, fmt, D, grp) if kt else Q.grp_row_bytes(k, fmt, D, grp)
-        return QTensor(Affine.of(data), Affine.of(scale), (n, k), rs,
+        if fmt in Q.FP_FORMATS:
+            kw["rsc"] = True
+        return QTensor(Affine.of(data), Affine.of(scale) if scale is not None else None, (n, k), rs,
                        Q.grp_scale_bytes(k, fmt, D, grp), D, wf=Q.mxu_wf(fmt),
                        grp=Q.grp_r(fmt, grp), kt=kt, **kw)
 
@@ -442,9 +444,9 @@ class QTensor:
             # a group chunk is a K-block, its lanes' D bytes each (4-bit: two rows a lane); KT:
             # the pair's
             data = self.data + rp * self.rs + c0.div_exact(self.D) * (
-                self.D * (g if self.wf == I.W8 else g // 2))
-        elif self.wf == I.W8:
-            data = self.data + r0 * self.rs + c0
+                g * I.block_bytes(self.wf, self.D))
+        elif self.wf == I.W8 or self.wf >= I.WHALF:
+            data = self.data + r0 * self.rs + c0 * (I.block_bytes(self.wf, self.D) // self.D)
         else:                     # 4-bit rows stream whole D-byte chunks of two D-blocks
             data = self.data + r0 * self.rs + c0.div_exact(2 * self.D) * self.D
         scale, k0 = None, self.k0
@@ -934,10 +936,11 @@ class Stationary:
     "MM"), so dot() runs an MM per range and adds them up (MM ACC)."""
 
     def __init__(self, src: Tile, chunks: list, KB: int, owners: list, pair: bool = False,
-                 qranges: list | None = None):
+                 qranges: list | None = None, afmt=I.A.INT8):
         self.src, self.chunks, self.KB, self.owners = src, chunks, KB, owners
         self.pair = pair
         self.qranges = qranges
+        self.afmt = I.A.code(afmt)
 
     def add_qrange(self, k0: int, k1: int) -> None:
         """Blocks [k0, k1) were written by one QACT (a part filled by quantize_into): they
@@ -978,7 +981,7 @@ class Stationary:
         if self.qranges is not None:
             qr = [(max(a, k) - k, min(b, k + kb) - k) for a, b in self.qranges
                   if a < k + kb and b > k]
-        v = Stationary(src, [(ab + k, mc)], kb, list(self.owners), qranges=qr)
+        v = Stationary(src, [(ab + k, mc)], kb, list(self.owners), qranges=qr, afmt=self.afmt)
         v.loop, v.parent = getattr(self, "loop", None), self
         return v
 
@@ -2103,7 +2106,7 @@ class Builder:
 
     def quantize(self, x: Tile, temp: bool = False, free: bool = False,
                  rscale: Tile | None = None, cscale: Tile | None = None,
-                 lo: bool = False, hl: bool = False, store=None):
+                 lo: bool = False, hl: bool = False, store=None, afmt=I.A.INT8):
         """QACT x's rows into ACT RAM blocks. free: the stationary does not keep x (its TMEM is
         free once the QACTs have read it), only its shape: operands kept in ACT RAM while TMEM
         is reused (a tiled prefill's MLP activations). rscale [rows] / cscale [cols]: quantize
@@ -2113,11 +2116,14 @@ class Builder:
         (flag HL, Config.QHL: lo in the KB blocks after hi's). store: (base, stride), each row's
         ACT bytes and records also to DRAM, row r at the byte address base + r stride (QACT ST,
         Config.QONCE: the operand act_load loads back, isa.qrow_bytes a row)."""
+        afmt = I.A.code(afmt)
+        if afmt and (not self.cfg.ACTFMT or hl or lo):
+            raise CompileError("floating quantize needs ACTFMT and an unsplit operand")
         if store is not None and (not self.cfg.QONCE or hl):
             raise CompileError("quantize(store=): the machine has no QONCE (QACT flag ST), or hl")
-        if store is not None and store[1] < I.qrow_bytes(-(-x.cols // self.cfg.D), self.cfg.D):
+        if store is not None and store[1] < I.qrow_bytes(-(-x.cols // self.cfg.D), self.cfg.D, afmt):
             raise CompileError(f"quantize(store=): rows {store[1]} bytes apart, each "
-                               f"{I.qrow_bytes(-(-x.cols // self.cfg.D), self.cfg.D)}")
+                               f"{I.qrow_bytes(-(-x.cols // self.cfg.D), self.cfg.D, afmt)}")
         if lo and not self.cfg.SPLITQ:
             raise CompileError("quantize(lo=True): the machine has no SPLITQ (QACT flag LO)")
         if hl and not (self.cfg.QHL and self.cfg.SPLITQ) or hl and lo:
@@ -2150,7 +2156,7 @@ class Builder:
         # 4-bit MM can feed the odd K-blocks to the second half of the columns. A taller tile
         # (up to ACT_ROWS rows) replays the streamed chunks instead: PAIR would not be faster
         pair = self.cfg.PAIR and 2 * x.rows <= self.cfg.MCOLS and not hl
-        st = Stationary(x, chunks, KB, owners, pair)
+        st = Stationary(x, chunks, KB, owners, pair, afmt=afmt)
         sl = Stationary(x, [], KB, [], pair) if hl else None      # (hl: lo's, KB blocks on)
         for m0 in builtins.range(0, x.rows, self.cfg.act_rows):
             mc = min(self.cfg.act_rows, x.rows - m0)
@@ -2165,7 +2171,7 @@ class Builder:
                 sto = (imm, store[1])
             self.emit(I.qact(src + m0 * rs, mc, ab, KB, rs, cscale=cs,
                              rscale=None if rsc is None else rsc + m0, dup=pair, lo=lo, hl=hl,
-                             store=sto, rc=rc,
+                             store=sto, rc=rc, afmt=afmt,
                              comment="quantize -> ACT" + (" lo" if lo else "")
                              + (" + DRAM" if store is not None else "")
                              + (" hi + lo" if hl else "")
@@ -2183,20 +2189,23 @@ class Builder:
                 s.src = _Parts(self, x.rows, x.cols, x.shape)
         return (st, sl) if hl else st
 
-    def stationary(self, rows: int, cols: int) -> Stationary:
+    def stationary(self, rows: int, cols: int, afmt=I.A.INT8) -> Stationary:
         """ACT RAM blocks for a stationary operand of `rows` rows (at most ACT_ROWS) and `cols`
         columns, filled in parts of whole blocks by quantize_into (a tiled prefill's attention
         output: a KV head's columns at a time). Each part's QACT gives its blocks a row scale of
         their own (docs/isa.md "QACT"), so a dot over the operand runs an MM per part
         (Stationary.qranges) and adds them up (MM ACC)."""
         D = self.cfg.D
+        afmt = I.A.code(afmt)
+        if afmt and not self.cfg.ACTFMT:
+            raise CompileError("floating stationary needs ACTFMT")
         if cols % D:
             raise CompileError(f"reduction dim {cols} must be a multiple of D={D}")
         if rows > self.cfg.act_rows:
             raise CompileError(f"a stationary of {rows} rows: ACT RAM holds {self.cfg.act_rows}")
         KB = cols // D
         pair = self.cfg.PAIR and 2 * rows <= self.cfg.MCOLS
-        st = Stationary(_Parts(self, rows, cols), [], KB, [], pair, qranges=[])
+        st = Stationary(_Parts(self, rows, cols), [], KB, [], pair, qranges=[], afmt=afmt)
         ab, owner = self.act_alloc(KB)
         for k in builtins.range(ab, ab + KB):
             self.act_live[k] = weakref.ref(st)
@@ -2230,7 +2239,7 @@ class Builder:
         (ab, mc), = st.chunks
         rs = x.rs if len(x.shape) == 2 else x.cols
         ra, src = (0, x.base) if at is None else self.addr(Affine(x.base) + Affine.of(at))
-        self.emit(I.qact(src, mc, ab + col // D, x.cols // D, rs, dup=st.pair, ra=ra,
+        self.emit(I.qact(src, mc, ab + col // D, x.cols // D, rs, dup=st.pair, ra=ra, afmt=st.afmt,
                          cscale=None if cscale is None else cscale.base,
                          rscale=None if rscale is None else rscale.base,
                          comment="quantize -> ACT (part)" + (" dup" if st.pair else "")
@@ -2252,14 +2261,14 @@ class Builder:
         (ab, mc), = st.chunks
         if not 0 <= row < row + rows <= mc:
             raise CompileError(f"act_load: rows {row} .. {row + rows - 1} of a {mc}-row operand")
-        n = I.qrow_bytes(st.KB, D)
+        n = I.qrow_bytes(st.KB, D, st.afmt)
         if rows > 1 and stride < n:
             raise CompileError(f"act_load: rows {stride} bytes apart, each {n}")
         if not self.stationary_valid(st):
             raise CompileError("stationary operand was overwritten in ACT RAM")
         ra, imm = self.addr(Affine.of(src))
         for r0 in (row, row + mc) if st.pair else (row,):   # (PAIR: the copies QACT DUP writes)
-            self.emit(I.lda(imm, rows, ab, st.KB, stride or n, arow=r0, ra=ra,
+            self.emit(I.lda(imm, rows, ab, st.KB, stride or n, arow=r0, ra=ra, afmt=st.afmt,
                             comment="DRAM -> ACT" + (" (dup)" if r0 != row else "")))
         st.add_qrange(0, st.KB)
 
@@ -2669,7 +2678,10 @@ class Builder:
             raise CompileError("dot(rowmax=True) needs M <= MCOLS and an output tile from "
                                "ol.empty/zeros/full (they reserve the row-max area)")
         g = w.grp
-        wg = self.cfg.WG if w.wf == I.W8 or self.cfg.WG == 1 else 2 * self.cfg.WG
+        floating = st.afmt != I.A.INT8 or w.wf >= I.WHALF
+        if floating and not self.cfg.ACTFMT:
+            raise CompileError("floating MXU operands need ACTFMT")
+        wg = 2 * self.cfg.WG if self.cfg.WG > 1 and w.wf in (I.W4I, I.W4F, I.WNV) else self.cfg.WG
         if g > 1 and g != wg:
             raise CompileError(f"dot: a matrix in groups of {g} rows on a machine of WG "
                                f"{self.cfg.WG} (its groups of this format: {wg} rows)")
@@ -2679,14 +2691,14 @@ class Builder:
         # PAIR (rows of one: a group takes a K-block a step at any M) reads a chunk's two
         # blocks' scales at once: 8-byte (nvfp4: 16-byte) aligned rows and an even first block
         al = 16 if w.wf == I.WNV else 8
-        pair = st.pair and g == 1 and w.wf != I.W8 and (unit or w.rsc or (
+        pair = not floating and st.pair and g == 1 and w.wf != I.W8 and (unit or w.rsc or (
             w.k0 % 2 == 0 and w.srs % al == 0 and Affine.of(w.scale).const % al == 0
             and all(c * getattr(v, "align", 1) % al == 0
                     for v, c in Affine.of(w.scale).terms.items())))
         # one MM per QACT range of the operand (an MM's rows read one Sa: docs/isa.md "MM"),
         # added up in the output: the first as asked (overwrite, ACC or ASCALE), the rest ACC;
         # RMAX on the last, whose written values are the sums
-        bpb = self.cfg.D if w.wf == I.W8 else self.cfg.D // 2   # streamed bytes per block
+        bpb = I.block_bytes(w.wf, self.cfg.D)
         parts = st.ranges()
         if w.kt and (not self.cfg.KT or g == 1 or w.k0 or
                      [tuple(r) for r in parts] != [(0, st.KB)]):
@@ -2707,7 +2719,7 @@ class Builder:
                 ins = I.mm(sa + k0 * bpb * g, ssa, out.base + m0 * ors, N,
                            k1 - k0 if spl is None else 2 + (spl[0] is not None), w.rs, ors,
                            mc, ab + k0, w.srs, unit=unit, acc=acc is not None or not first,
-                           rmax=rowmax and last, wf=w.wf, pair=ppair, k0=kp, rsc=w.rsc, grp=g,
+                           rmax=rowmax and last, wf=w.wf, afmt=st.afmt, pair=ppair, k0=kp, rsc=w.rsc, grp=g,
                            kt=w.kt, hld=0 if spl is None else spl[1],
                            ascale=acc_scale.base if acc_scale is not None and first else None,
                            ra=ra, rb=rb,
