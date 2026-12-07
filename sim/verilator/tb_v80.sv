@@ -4,10 +4,15 @@
 module tb_v80;
   parameter int WORDS = 1 << 20;
   localparam int NCH = 8, BEATS = WORDS / NCH / 8;
-  logic cclk = 0, aclk = 0, rst = 1, arst = 1, dump = 0;
+  localparam int CP = 500_000_000 / `OTPU_V80_CORE_KHZ;
+  localparam int AP = 500_000_000 / `OTPU_V80_AXI_KHZ;
+  logic cclk = 0, cclk_f = 0, aclk = 0, rst = 1, arst = 1, dump = 0;
   longint cyc = 0;
-  always #(500_000_000 / `OTPU_V80_CORE_KHZ) cclk = ~cclk;
-  always #(500_000_000 / `OTPU_V80_AXI_KHZ) aclk = ~aclk;
+  always #(AP) aclk = ~aclk;
+  initial forever begin                   // clk_f rises with each edge of the core clock
+    #(CP / 2) cclk_f = 1'b0;
+    #(CP - CP / 2) begin cclk = ~cclk; cclk_f = 1'b1; end
+  end
   always @(posedge cclk) cyc <= cyc + 1;
   initial begin repeat (40) @(negedge aclk); arst = 0; end
   logic [11:0] awaddr = '0, araddr = '0;
@@ -37,7 +42,7 @@ module tb_v80;
   logic [NCH-1:0][1:0] m_rresp;
   logic [NCH-1:0] m_rlast;
 
-  otpu_v80_sys dut(.clk(cclk), .rst, .aclk, .arst,
+  otpu_v80_sys dut(.clk(cclk), .clk_f(cclk_f), .rst, .aclk, .arst,
     .s_ctl_awaddr(awaddr), .s_ctl_awvalid(awvalid), .s_ctl_awready(awready),
     .s_ctl_wdata(wdata), .s_ctl_wstrb(4'hF), .s_ctl_wvalid(wvalid), .s_ctl_wready(wready),
     .s_ctl_bresp(bresp), .s_ctl_bvalid(bvalid), .s_ctl_bready(1'b1),

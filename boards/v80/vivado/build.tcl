@@ -45,16 +45,21 @@ if {![file exists $marker]} {
     add_files -norecurse $out/otpu_v80_config.vh
   }
   create_bd_cell -type module -reference otpu_v80_ports accelerator
-  # Generate both accelerator clocks in the reloadable PL from AMR's PL2.
-  # The PF1 management interconnect retains its original PL0 clock.
+  # Generate the accelerator clocks in the reloadable PL from AMR's PL2.
+  # clk_out1 clocks the HBM AXI path (aclk), clk_out2 clocks the core (clk),
+  # and clk_out3 provides the phase-aligned 2x TMEM clock (clk_f) with
+  # matched routing to clk_out2. PF1 retains its original PL0 clock.
   set mem_clock [create_bd_cell -type ip -vlnv xilinx.com:ip:clk_wizard:* mem_clock]
   set_property -dict [list CONFIG.PRIM_SOURCE No_buffer \
-    CONFIG.CLKOUT_USED {true,true,false,false,false,false,false} \
-    CONFIG.CLKOUT_REQUESTED_OUT_FREQUENCY "$AXI_MHZ,$CORE_MHZ,100,100,100,100,100" \
+    CONFIG.CLKOUT_USED {true,true,true,false,false,false,false} \
+    CONFIG.CLKOUT_REQUESTED_OUT_FREQUENCY "$AXI_MHZ,$CORE_MHZ,$TMEM_MHZ,100,100,100,100" \
+    CONFIG.CLKOUT_REQUESTED_PHASE {0.000,0.000,0.000,0.000,0.000,0.000,0.000} \
+    CONFIG.CLKOUT_MATCHED_ROUTING {false,true,true,false,false,false,false} \
     CONFIG.USE_LOCKED true] $mem_clock
   connect_bd_net [get_bd_pins cips/pl2_ref_clk] [get_bd_pins mem_clock/clk_in1]
   create_bd_cell -type ip -vlnv xilinx.com:ip:proc_sys_reset:* core_reset
   connect_bd_net [get_bd_pins mem_clock/clk_out2] [get_bd_pins core_reset/slowest_sync_clk] [get_bd_pins accelerator/clk]
+  connect_bd_net [get_bd_pins mem_clock/clk_out3] [get_bd_pins accelerator/clk_f]
   connect_bd_net [get_bd_pins mem_clock/locked] [get_bd_pins core_reset/dcm_locked]
   connect_bd_net [get_bd_pins cips/pl0_resetn] [get_bd_pins core_reset/ext_reset_in]
   connect_bd_net [get_bd_pins core_reset/peripheral_aresetn] [get_bd_pins accelerator/core_resetn]
@@ -111,9 +116,18 @@ if {![file exists $marker]} {
     }
   }
   validate_bd_design
-  foreach {pin mhz} [list clk $CORE_MHZ aclk $AXI_MHZ] {
+  foreach {pin mhz} [list clk $CORE_MHZ clk_f $TMEM_MHZ aclk $AXI_MHZ] {
     set hz [get_property CONFIG.FREQ_HZ [get_bd_pins accelerator/$pin]]
     if {abs($hz - 1e6*$mhz) > 1000} {error "$pin is $hz Hz, target specifies $mhz MHz"}
+  }
+  set core_hz [get_property CONFIG.FREQ_HZ [get_bd_pins accelerator/clk]]
+  set tmem_hz [get_property CONFIG.FREQ_HZ [get_bd_pins accelerator/clk_f]]
+  if {$TMEM_PMP == 1 && abs($tmem_hz - 2.0*$core_hz) > 1000} {
+    error "clk_f ($tmem_hz Hz) must be 2x clk ($core_hz Hz) for TMEM_PMP=1"
+  }
+  foreach pin {clk_out2 clk_out3} {
+    set ph [get_property CONFIG.PHASE [get_bd_pins mem_clock/$pin]]
+    if {abs($ph) > 1e-3} {error "mem_clock/$pin phase is $ph deg, expected 0.0"}
   }
   set ctl_hz [get_property CONFIG.FREQ_HZ [get_bd_intf_pins PF1/smartconnect_pf1/M01_AXI]]
   if {abs($ctl_hz - 1e6*$CORE_MHZ) > 1000} {error "PF1 register master is $ctl_hz Hz"}
@@ -131,6 +145,9 @@ if {![file exists $marker]} {
     add_files -fileset constrs_1 -norecurse $f
     set_property -dict [list SCOPED_TO_REF $ref PROCESSING_ORDER LATE USED_IN_SYNTHESIS false] [get_files $f]
   }
+  set clk2x_tcl $root/boards/ypcb-00338/constraints/otpu_clk2x.tcl
+  add_files -fileset constrs_1 -norecurse $clk2x_tcl
+  set_property -dict [list PROCESSING_ORDER LATE USED_IN_SYNTHESIS false] [get_files $clk2x_tcl]
   set_property STEPS.OPT_DESIGN.TCL.PRE $root/boards/v80/vivado/check_cdc.tcl [get_runs impl_1]
   set_property strategy Performance_Auto_3 [get_runs impl_1]
   if {$amr_project ne ""} {

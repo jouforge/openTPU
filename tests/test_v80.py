@@ -49,6 +49,28 @@ def test_v80_board_model(have_verilator, model, fmt):
         assert board.stats[-1]["instructions"] == ref.stats[-1]["instructions"]
 
 
+def test_v80_prepare_clocks(tmp_path):
+    """V80 target configures 150 / 300 / 300 MHz (core / pumped TMEM / HBM AXI)."""
+    t = T.load("v80")
+    assert t.uarch["TMEM_PMP"] == 1
+    assert t.platform["core_mhz"] == 150.0
+    assert t.platform["tmem_mhz"] == 300.0
+    assert t.platform["axi_mhz"] == 300.0
+    prepare(tmp_path)
+    cfg = (tmp_path / "otpu_v80_config.vh").read_text()
+    ports = (tmp_path / "otpu_v80_ports.v").read_text()
+    tcl = (tmp_path / "target.tcl").read_text()
+    assert ".TMEM_PMP(1)" in cfg
+    assert "`define OTPU_V80_CORE_KHZ 150000\n" in cfg
+    assert "`define OTPU_V80_TMEM_KHZ 300000\n" in cfg
+    assert "`define OTPU_V80_AXI_KHZ 300000\n" in cfg
+    assert "input clk_f" in ports and ".clk_f(clk_f)" in ports
+    assert "set CORE_MHZ 150.0\n" in tcl
+    assert "set TMEM_MHZ 300.0\n" in tcl
+    assert "set TMEM_PMP 1\n" in tcl
+    assert "set AXI_MHZ 300.0\n" in tcl
+
+
 def test_qdma_bar_and_channel_addresses(tmp_path, monkeypatch):
     """BAR2 and queue zero belong to one PF. Only the register window is mapped."""
     import os

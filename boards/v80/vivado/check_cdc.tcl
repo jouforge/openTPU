@@ -13,3 +13,7 @@ set stages [get_cells -quiet -hier -filter {ORIG_REF_NAME == otpu_mxu_stage || R
 if {![llength $stages] || ![info exists ::otpu_mxu_stage_ok] || $::otpu_mxu_stage_ok != [llength $stages]} {
   error "expected constrained crossings for all [llength $stages] MXU posted-beat stages"
 }
+set pumps [get_cells -quiet -hier -filter {ORIG_REF_NAME == otpu_pump_bank || REF_NAME == otpu_pump_bank}]
+if {![llength $pumps] || ![info exists ::otpu::ok(otpu_clk2x_tmem)] || $::otpu::ok(otpu_clk2x_tmem) != [llength $pumps]} {
+  error "expected constrained 2x crossings for all [llength $pumps] pumped TMEM banks"
+}

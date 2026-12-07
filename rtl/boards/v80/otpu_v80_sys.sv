@@ -1,5 +1,6 @@
-// Alveo V80 user logic. The PF1 clock converter delivers registers on the
-// accelerator clock. All HBM AXI ports share aclk.
+// Alveo V80 user logic. The PF1 SmartConnect delivers registers on the
+// accelerator clock (clk); clk_f is 2x clk, phase-aligned, for TMEM_PMP 1.
+// All HBM AXI ports share aclk.
 // Each bridge issues ordered 32-byte INCR bursts to its 4 GiB window. Its
 // posted weight reads land directly in the slice's chunk FIFO on aclk.
 `ifndef OTPU_V80_NCH
@@ -11,7 +12,7 @@ module otpu_v80_sys #(
   parameter int CB  = 128,
   parameter logic [47:0] HBM_BASE = `OTPU_V80_HBM_BASE
 ) (
-  input  logic clk, rst, aclk, arst,
+  input  logic clk, clk_f, rst, aclk, arst,
   input  logic [11:0]             s_ctl_awaddr,
   input  logic                    s_ctl_awvalid,
   output logic                    s_ctl_awready,
@@ -77,7 +78,7 @@ module otpu_v80_sys #(
   otpu_board #(.S(1), .NCH(NCH), .CB(CB), .CORE_KHZ(`OTPU_V80_CORE_KHZ),
                .CH_LOG2(CL), .DRAM_LOG2(CL + $clog2(NCH)), .NAT_XQB(2),
                .HAS_TEMP(0), .HAS_I2C(0), .HOSTCAL(0), .DDR_MTS(0) `OTPU_BOARD) u_board (
-    .clk, .clk_f(clk), .rst, .ctl_mrst(rst), .calib({NCH{cal_s2}}), .ded('0), .temp('0),
+    .clk, .clk_f, .rst, .ctl_mrst(rst), .calib({NCH{cal_s2}}), .ded('0), .temp('0),
     .led(), .i2c_lo(), .i2c_pin('1),
     .x2_s_tdata(), .x2_s_tvalid(), .x2_s_tlast(), .x2_s_tready('0),
     .x2_m_tdata('0), .x2_m_tvalid('0), .x2_m_tlast('0), .x2_m_thdr('0), .x2_m_tready(),
