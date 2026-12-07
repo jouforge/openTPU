@@ -77,6 +77,8 @@ def prepare(out):
     params = boardmacro.board_params(t, nch, cb)
     if (params["S"], nch, cb, p["channel_bytes"], t.family) != (1, 8, 128, 1 << 32, "generic"):
         raise ValueError("the V80 NoC maps eight 4 GiB channels of a single generic WG8 slice")
+    if params["TMEM_PMP"] == 1 and p["axi_mhz"] != 2 * p["core_mhz"]:
+        raise ValueError("the pumped V80 TMEM needs aclk at twice clk")
     out.mkdir(parents=True, exist_ok=True)
     write_generated(out / "otpu_v80_config.vh",
         boardmacro.board_defines(params) +

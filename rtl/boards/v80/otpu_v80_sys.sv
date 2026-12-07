@@ -77,7 +77,7 @@ module otpu_v80_sys #(
   otpu_board #(.S(1), .NCH(NCH), .CB(CB), .CORE_KHZ(`OTPU_V80_CORE_KHZ),
                .CH_LOG2(CL), .DRAM_LOG2(CL + $clog2(NCH)), .NAT_XQB(2),
                .HAS_TEMP(0), .HAS_I2C(0), .HOSTCAL(0), .DDR_MTS(0) `OTPU_BOARD) u_board (
-    .clk, .clk_f(clk), .rst, .ctl_mrst(rst), .calib({NCH{cal_s2}}), .ded('0), .temp('0),
+    .clk, .clk_f(aclk), .rst, .ctl_mrst(rst), .calib({NCH{cal_s2}}), .ded('0), .temp('0),
     .led(), .i2c_lo(), .i2c_pin('1),
     .x2_s_tdata(), .x2_s_tvalid(), .x2_s_tlast(), .x2_s_tready('0),
     .x2_m_tdata('0), .x2_m_tvalid('0), .x2_m_tlast('0), .x2_m_thdr('0), .x2_m_tready(),

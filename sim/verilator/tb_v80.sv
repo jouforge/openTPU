@@ -6,8 +6,13 @@ module tb_v80;
   localparam int NCH = 8, BEATS = WORDS / NCH / 8;
   logic cclk = 0, aclk = 0, rst = 1, arst = 1, dump = 0;
   longint cyc = 0;
-  always #(500_000_000 / `OTPU_V80_CORE_KHZ) cclk = ~cclk;
-  always #(500_000_000 / `OTPU_V80_AXI_KHZ) aclk = ~aclk;
+  // Both Clocking Wizard outputs rise together. Schedule them in the same process so
+  // rounding to the simulator time unit cannot drift the two TMEM phases apart.
+  localparam int FAST_PERIOD = (1_000_000_000 + `OTPU_V80_AXI_KHZ / 2) / `OTPU_V80_AXI_KHZ;
+  always begin
+    #(FAST_PERIOD / 2) aclk = 1'b0;
+    #(FAST_PERIOD - FAST_PERIOD / 2) begin cclk = ~cclk; aclk = 1'b1; end
+  end
   always @(posedge cclk) cyc <= cyc + 1;
   initial begin repeat (40) @(negedge aclk); arst = 0; end
   logic [11:0] awaddr = '0, araddr = '0;

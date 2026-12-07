@@ -131,6 +131,9 @@ if {![file exists $marker]} {
     add_files -fileset constrs_1 -norecurse $f
     set_property -dict [list SCOPED_TO_REF $ref PROCESSING_ORDER LATE USED_IN_SYNTHESIS false] [get_files $f]
   }
+  set pump_xdc $root/boards/ypcb-00338/constraints/otpu_clk2x.tcl
+  add_files -fileset constrs_1 -norecurse $pump_xdc
+  set_property -dict [list PROCESSING_ORDER LATE USED_IN_SYNTHESIS false] [get_files $pump_xdc]
   set_property STEPS.OPT_DESIGN.TCL.PRE $root/boards/v80/vivado/check_cdc.tcl [get_runs impl_1]
   set_property strategy Performance_Auto_3 [get_runs impl_1]
   if {$amr_project ne ""} {
