@@ -80,9 +80,16 @@ module otpu_mxf
 
   // Decode the stored integer factor v * 2^-d exactly into binary32, with openTPU FTZ.
   function automatic f32_t int_scale(input logic signed [15:0] v, input logic [7:0] d);
-    f32_t x;
-    x = i2f(32'(v));
-    return (x[30:23] <= d) ? {x[31], 31'd0} : {x[31], (x[30:23] - d), x[22:0]};
+    logic [15:0] mag, norm;
+    logic [3:0] top;
+    logic [7:0] e;
+    mag = v[15] ? -v : v;
+    top = '0;
+    for (int b = 0; b < 16; b++)
+      if (mag[b]) top = 4'(b);
+    norm = mag << (4'd15 - top);
+    e = 8'd127 + 8'(top);
+    return (mag == 0 || e <= d) ? {v[15], 31'd0} : {v[15], (e - d), norm[14:0], 8'd0};
   endfunction
   function automatic logic signed [7:0] dec4(input logic [3:0] x, input bit e2m1);
     logic signed [7:0] mag;
@@ -98,9 +105,7 @@ module otpu_mxf
   logic [15:0] code;
   logic [7:0] dw, nv;
   logic [5:0] mult;
-  logic signed [7:0] wc;
   logic [DL-1:0] ix;
-  f32_t weight, weight_r;
   always_comb begin
     ix = i;
     if (wide) ix = i << 1;
@@ -108,8 +113,6 @@ module otpu_mxf
     if (tail) ix[DL-1] = odd;
     code = 16'(w0 >> (8*int'(ix)));
     if (wide && i[DL-1]) code = 16'(w1 >> (8*int'(ix)));
-    wc = four ? dec4((grouped ? n[0] : i[0]) ? code[7:4] : code[3:0], wf != 3'd1)
-              : $signed(code[7:0]);
     dw = meta[7:0];
     mult = four ? meta[8 + 6*int'(i[DL-1 -: 2]) +: 6] : 6'd1;
     nv = meta[8*int'(i[DL-1 -: 3]) +: 8];
@@ -118,21 +121,40 @@ module otpu_mxf
       mult = {2'd0, |nv[6:3], nv[2:0]};
     end
     if (unit || c.flags[7]) begin dw = '0; mult = 6'd1; end
-    weight = wf[2] ? act_unpack(code, 4'(wf) - 4'd3)
-                   : int_scale(16'(wc) * $signed({1'b0, mult}), dw);
-    if (tail && i[DL-1]) weight = F_ZERO;
   end
 
-  logic [2:0] phase, term_slot, ri, delay_n;
+  // Three input stages: select a byte pair from the weight beat, decode its code and
+  // block multiplier, then normalize a signed integer coefficient into binary32.
+  logic [15:0] code1;
+  logic [2:0] wf1;
+  logic hi1, four1, zero1, zero2, float2;
+  logic [7:0] dw1, dw2;
+  logic [5:0] mult1;
+  logic signed [7:0] wc1;
+  logic signed [15:0] coeff2;
+  f32_t fweight2, weight_r;
+  always_comb
+    wc1 = four1 ? dec4(hi1 ? code1[7:4] : code1[3:0], wf1 != 3'd1) : $signed(code1[7:0]);
+  always_ff @(posedge clk) begin
+    code1 <= code; wf1 <= wf; four1 <= four; hi1 <= grouped ? n[0] : i[0];
+    dw1 <= dw; mult1 <= mult; zero1 <= tail && i[DL-1];
+    coeff2 <= 16'(wc1) * $signed({1'b0, mult1});
+    fweight2 <= act_unpack(code1, 4'(wf1) - 4'd3);
+    dw2 <= dw1; float2 <= wf1[2]; zero2 <= zero1;
+    weight_r <= zero2 ? F_ZERO : float2 ? fweight2 : int_scale(coeff2, dw2);
+  end
+
+  logic [2:0] phase, phase1, phase2, term_slot, ri, delay_n;
+  logic [1:0] decode_v;
   logic term_v, read_alpha;
   logic [LAT-1:0] pv;
   logic [2:0] slot [LAT];
   f32_t sa [MCOLS], sum [MCOLS], old [MCOLS], alpha [MCOLS], mx [MCOLS], p [MCOLS];
   f32_t part [MCOLS][LAT];
   always_ff @(posedge clk) begin
-    term_v <= !rst && state == TERMS;
-    term_slot <= phase;
-    weight_r <= weight;
+    decode_v <= rst ? '0 : {decode_v[0], state == TERMS};
+    term_v <= !rst && decode_v[1];
+    phase1 <= phase; phase2 <= phase1; term_slot <= phase2;
     pv <= rst ? '0 : {pv[LAT-2:0], term_v};
     slot[0] <= term_slot;
     for (int l = 1; l < LAT; l++) slot[l] <= slot[l-1];
@@ -141,10 +163,14 @@ module otpu_mxf
     wire [63:0] rec = act_scale[64*col +: 64];
     wire [3:0] fmt = (rec[63:36] == ACT_MARK[31:4]) ? rec[35:32] : AF_INT;
     wire [15:0] raw = {act_high[8*(col*D + int'(i)) +: 8], act_low[8*(col*D + int'(i)) +: 8]};
-    f32_t ar, a, b, cv;
+    logic [15:0] raw1;
+    logic [7:0] da1;
+    logic [3:0] fmt1;
+    f32_t ar2, ar, a, b, cv;
     always_ff @(posedge clk) begin
-      ar <= fmt == AF_INT ? int_scale(16'($signed(raw[7:0])), rec[32 + 8*int'(i[DL-1 -: 2]) +: 8])
-                          : act_unpack(raw, fmt);
+      raw1 <= raw; fmt1 <= fmt; da1 <= rec[32 + 8*int'(i[DL-1 -: 2]) +: 8];
+      ar2 <= fmt1 == AF_INT ? int_scale(16'($signed(raw1[7:0])), da1) : act_unpack(raw1, fmt1);
+      ar <= ar2;
       if (state == ACT_WAIT && k == 0) sa[col] <= rec[31:0];
       if (state == ROW_START)
         for (int l = 0; l < LAT; l++) part[col][l] <= F_ZERO;
@@ -164,7 +190,7 @@ module otpu_mxf
     end
     otpu_fp_mac u_mac (.clk, .en(1'b1), .a, .b, .c(cv), .p(p[col]));
     always_ff @(posedge clk) begin
-      if (state == DRAIN && !term_v && pv == 0) sum[col] <= part[col][0];
+      if (state == DRAIN && decode_v == 0 && !term_v && pv == 0) sum[col] <= part[col][0];
       if (state == MAC_WAIT && delay_n == 0) sum[col] <= p[col];
       if (state == WRITE && t_gnt && int'(j) == col)
         mx[col] <= (n == 0) ? sum[col] : fp_max(mx[col], sum[col]);
@@ -252,7 +278,7 @@ module otpu_mxf
           else begin k <= k + 1'b1; state <= PLAN; end
         end
       end
-      DRAIN: if (!term_v && pv == 0) begin ri <= 1; state <= REDUCE; end
+      DRAIN: if (decode_v == 0 && !term_v && pv == 0) begin ri <= 1; state <= REDUCE; end
       REDUCE, SCALE_A, SCALE_W, ACCUM: begin op <= state; delay_n <= 3'(LAT-1); state <= MAC_WAIT; end
       MAC_WAIT: if (delay_n != 0) delay_n <= delay_n - 1'b1;
                 else case (op)
