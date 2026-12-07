@@ -49,17 +49,24 @@ if {![file exists $marker]} {
   # The PF1 management interconnect retains its original PL0 clock.
   set mem_clock [create_bd_cell -type ip -vlnv xilinx.com:ip:clk_wizard:* mem_clock]
   set_property -dict [list CONFIG.PRIM_SOURCE No_buffer \
-    CONFIG.CLKOUT_USED {true,true,false,false,false,false,false} \
-    CONFIG.CLKOUT_REQUESTED_OUT_FREQUENCY "$AXI_MHZ,$CORE_MHZ,100,100,100,100,100" \
+    CONFIG.CLKOUT_USED {true,false,false,false,false,false,false} \
+    CONFIG.CLKOUT_REQUESTED_OUT_FREQUENCY "$AXI_MHZ,100,100,100,100,100,100" \
+    CONFIG.CLKOUT_DRIVES {MBUFGCE,BUFG,BUFG,BUFG,BUFG,BUFG,BUFG} \
+    CONFIG.CE_TYPE HARDSYNC \
     CONFIG.USE_LOCKED true] $mem_clock
   connect_bd_net [get_bd_pins cips/pl2_ref_clk] [get_bd_pins mem_clock/clk_in1]
+  # Release the leaf divider after lock. The wizard sequences the divider
+  # reset and clock enable in its undivided clock domain.
+  connect_bd_net [get_bd_pins mem_clock/locked] [get_bd_pins mem_clock/clk_out1_clr_n] [get_bd_pins mem_clock/clk_out1_ce]
+  set core_clk [get_bd_pins mem_clock/clk_out1_o2]
+  set axi_clk [get_bd_pins mem_clock/clk_out1_o1]
   create_bd_cell -type ip -vlnv xilinx.com:ip:proc_sys_reset:* core_reset
-  connect_bd_net [get_bd_pins mem_clock/clk_out2] [get_bd_pins core_reset/slowest_sync_clk] [get_bd_pins accelerator/clk]
+  connect_bd_net $core_clk [get_bd_pins core_reset/slowest_sync_clk] [get_bd_pins accelerator/clk]
   connect_bd_net [get_bd_pins mem_clock/locked] [get_bd_pins core_reset/dcm_locked]
   connect_bd_net [get_bd_pins cips/pl0_resetn] [get_bd_pins core_reset/ext_reset_in]
   connect_bd_net [get_bd_pins core_reset/peripheral_aresetn] [get_bd_pins accelerator/core_resetn]
   create_bd_cell -type ip -vlnv xilinx.com:ip:proc_sys_reset:* mem_reset
-  connect_bd_net [get_bd_pins mem_clock/clk_out1] [get_bd_pins mem_reset/slowest_sync_clk] [get_bd_pins accelerator/aclk]
+  connect_bd_net $axi_clk [get_bd_pins mem_reset/slowest_sync_clk] [get_bd_pins accelerator/aclk]
   connect_bd_net [get_bd_pins mem_clock/locked] [get_bd_pins mem_reset/dcm_locked]
   connect_bd_net [get_bd_pins cips/pl0_resetn] [get_bd_pins mem_reset/ext_reset_in]
   connect_bd_net [get_bd_pins mem_reset/peripheral_aresetn] [get_bd_pins accelerator/mem_resetn]
@@ -72,7 +79,7 @@ if {![file exists $marker]} {
   connect_bd_net [get_bd_pins ctl_aclk] [get_bd_pins smartconnect_pf1/aclk1]
   connect_bd_intf_net [get_bd_intf_pins smartconnect_pf1/M01_AXI] [get_bd_intf_pins M_CTL]
   current_bd_instance /
-  connect_bd_net [get_bd_pins mem_clock/clk_out2] [get_bd_pins PF1/ctl_aclk]
+  connect_bd_net $core_clk [get_bd_pins PF1/ctl_aclk]
   connect_bd_intf_net [get_bd_intf_pins PF1/M_CTL] [get_bd_intf_pins accelerator/S_CTL]
   assign_bd_address -offset [expr {0x20200000000 + $BAR_OFFSET}] -range 4K \
     -target_address_space [get_bd_addr_spaces cips/CPM_PCIE_NOC_1] \
@@ -97,7 +104,7 @@ if {![file exists $marker]} {
       [get_bd_intf_pins $noc/$axi]
   }
   set_property CONFIG.ASSOCIATED_BUSIF [join $ports :] [get_bd_pins $noc/aclk9]
-  connect_bd_net [get_bd_pins mem_clock/clk_out1] [get_bd_pins $noc/aclk9]
+  connect_bd_net $axi_clk [get_bd_pins $noc/aclk9]
   assign_bd_address
   validate_bd_design
   for {set ch 0} {$ch < $NCH} {incr ch} {
@@ -184,10 +191,7 @@ if {[get_property STEPS.OPT_DESIGN.TCL.PRE [get_runs impl_1]] ne $check_cdc} {
 }
 finish impl_1 $jobs write_device_image
 open_run impl_1
-set bufs [get_cells -quiet -hier -filter {IS_PRIMITIVE && REF_NAME =~ *BUFG*}]
-set outs [get_pins -quiet -of_objects $bufs -filter {DIRECTION == OUT}]
-set roots [get_nets -quiet -of_objects $outs -filter {CLOCK_DELAY_GROUP == otpu_tmem}]
-if {[llength $roots] != 2} {error "expected both routed TMEM clock nets in otpu_tmem, found $roots"}
+source $root/boards/v80/vivado/tmem_clock.tcl
 report_timing_summary -report_unconstrained -file $out/reports/timing.rpt
 report_route_status -file $out/reports/route.rpt
 report_drc -file $out/reports/drc.rpt
