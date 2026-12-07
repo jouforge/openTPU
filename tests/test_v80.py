@@ -24,7 +24,7 @@ class V80Simulation(SimTransport):
         return "tb_v80", srcs, {"WORDS": len(self.ch[0]) * self.nch // 4}
 
 
-@pytest.mark.parametrize(("model", "fmt"), [("qwen3", "int8"), ("qwen35", "fp4")])
+@pytest.mark.parametrize(("model", "fmt"), [("qwen3", "int8"), ("qwen3", "fp16"), ("qwen35", "fp4")])
 def test_v80_board_model(have_verilator, model, fmt):
     from test_bcuwg_board import _tiny
     from opentpu.host.boardmacro import build_id
