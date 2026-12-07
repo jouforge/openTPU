@@ -516,6 +516,19 @@ def test_sim_config_sizes_the_format_when_int8_is_over_4gib():
     assert sim_config(small, 256, wformat="fp4") == sim_config(small, 256)
 
 
+@pytest.mark.parametrize(("layers", "head"), [("fp16", None), ("int8", "bf16")])
+def test_sim_config_sizes_wide_weights(layers, head):
+    from opentpu import target as T
+    from opentpu.host.board import sim_config
+    from opentpu.llm.qwen3 import PREFILL_ROWS, Spec
+
+    spec = Spec(hidden=256, layers=2, n_q=4, n_kv=2, head_dim=128, ffn=512, vocab=65536)
+    base = T.config("v80")
+    cfg = sim_config(spec, 256, base, wformat=layers, head_format=head)
+    image = spec.image(base, 256, 1, PREFILL_ROWS, wformat=layers, head_format=head)
+    assert sim_config(spec, 256, base).DRAM_BYTES < image.nbytes <= cfg.DRAM_BYTES
+
+
 def test_sim_config_is_never_over_the_cards_dram():
     """At AW 36 (bcu1525-wg) the int8 image is sized where it fits the card's DRAM, else the
     run's formats are, as at 4 GiB at AW 32: the DRAM was 2^AW's to size, so the 35B-A3B's

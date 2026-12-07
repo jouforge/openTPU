@@ -2432,19 +2432,22 @@ def sim_config(spec, cap: int, base=None, rows: int | None = None, lookup: bool 
     two): the image with I/O rows for `rows` tokens per run (default the Engine's
     PREFILL_ROWS; lookup: with the resident decode's tables, Engine(resident=True)), then the
     program area. The board model's memory, and the ISA reference that runs the same
-    layout. The image sized is the int8 one (the largest: every format of a model gets the
-    same DRAM), or where that is over the card's DRAM (base's, at most 2^AW: 4 GiB at AW 32,
-    Qwen3.5-4B's; the BCU's 32 GiB at AW 36, Qwen3.6-35B-A3B's, which 2^AW gave 64 GiB) the one
-    in `wformat` / `head_format`."""
+    layout. Low-precision runs use the int8 image size where it fits the card's DRAM.
+    A larger element format or an int8 image over the card's capacity uses the requested
+    layer and head formats."""
     from opentpu.isasim import board_config
     from opentpu.llm.qwen3 import PREFILL_ROWS, has_lookup
     base = base or board_config()
     lookup = lookup or getattr(spec, "embed", "f32") == "int8"     # as Engine: always tables
     kw = {"lookup": True} if lookup and has_lookup(spec) else {}
     big = replace(base, DRAM_BYTES=min(1 << base.AW, base.DRAM_BYTES))   # (AW 32: 4 GiB)
-    try:
-        probe = spec.image(big, cap, 1, rows or PREFILL_ROWS, **kw)
-    except MemoryError:
+    probe = None
+    if wformat not in ("fp16", "bf16") and head_format not in ("fp16", "bf16"):
+        try:
+            probe = spec.image(big, cap, 1, rows or PREFILL_ROWS, **kw)
+        except MemoryError:
+            pass
+    if probe is None:
         probe = spec.image(big, cap, 1, rows or PREFILL_ROWS, wformat=wformat,
                            head_format=head_format, **kw)
     need = -(-probe.nbytes // 4096) * 4096 + 4 * base.IMEM_WORDS
