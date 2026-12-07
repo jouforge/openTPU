@@ -22,8 +22,8 @@ Formats (the survey; the MXU's own formats are below, "the MXU's formats")
   int4k, e2m1k  two-level (k-quant style) scales that fit one 32-bit word per 128 elements: a
             bf16 scale per 128 and an unsigned 4-bit multiplier m in [1, 15] per 32, so the
             sub-block scale is bf16 * m (the elements are int4 or E2M1; the MXU's fp4 before MX)
-  mx-int8, mx-int4, mx-fp4, mx-nvfp4  the MX MXU's formats (quantize_mxu: int8x, int4x,
-            fp4x6, nvfp4), their bits the element and scale-row bytes
+  mx-int8, mx-int4, mx-fp4, mx-nvfp4  the integer MXU's weight formats
+  mx-fp16, mx-bf16, mx-e4m3, mx-e5m2  typed floating weights with one fp32 scale per row
 
 `search=True` replaces the round-to-nearest scale (amax / qmax) by the candidate that minimizes
 the block's squared error (a small grid of scales below and around it, each rounded to the
@@ -301,7 +301,7 @@ def scale_bytes(K: int, fmt: str, D: int = 128, rsc: bool = False) -> int:
     if K % D:
         raise ValueError(f"inner dimension {K} is not a multiple of D={D}")
     KB = K // D
-    if rsc or fmt in A.CODES and fmt != "int8":
+    if rsc or fmt in FP_FORMATS:
         return 4
     if fmt == "int8":
         return 4 + 4 * -(-KB // 4)
@@ -410,6 +410,8 @@ def pack_scales(fmt: str, Sw, dw=None, m=None, e4=None) -> np.ndarray:
     E4M3 bytes e4 [N, KB, NVG] (nvfp4)."""
     Sw = np.asarray(Sw, np.float32).reshape(-1)
     N = len(Sw)
+    if fmt in FP_FORMATS:
+        return np.ascontiguousarray(Sw[:, None], dtype="<f4").view(np.uint8)
     KB = (e4 if fmt == "nvfp4" else dw).shape[1]
     rows = np.zeros((N, scale_bytes(KB, fmt, 1)), np.uint8)
     rows[:, :4] = Sw[:, None].view(np.uint8)
@@ -436,8 +438,8 @@ def unpack_scales(srows: np.ndarray, fmt: str, KB: int, k0: int = 0, rsc: bool =
     srows = np.ascontiguousarray(srows, np.uint8)
     N = srows.shape[0]
     G = NVG if fmt == "nvfp4" else NSUB
-    Sw = srows[:, :4].copy().view(np.float32)[:, 0]
-    if rsc:
+    Sw = srows[:, :4].copy().view("<f4")[:, 0]
+    if rsc or fmt in FP_FORMATS:
         return Sw, np.zeros((N, KB, G), np.int64), np.ones((N, KB, G), np.int64)
     kk = k0 + np.arange(KB)
     if fmt == "int8":
@@ -454,8 +456,11 @@ def unpack_scales(srows: np.ndarray, fmt: str, KB: int, k0: int = 0, rsc: bool =
 
 
 def elements(rows: np.ndarray, fmt: str, K: int) -> np.ndarray:
-    """The integer elements w [N, K] the MXU multiplies (int8; 4-bit codes decoded)."""
+    """Streamed elements [N, K] before the row or block scale."""
     rows = np.asarray(rows, np.uint8)
+    if fmt in FP_FORMATS:
+        dtype = "<u2" if A.width(fmt) == 2 else np.uint8
+        return A.decode(np.ascontiguousarray(rows).view(dtype)[:, :K], fmt)
     if fmt == "int8":
         return rows[:, :K].view(np.int8)
     return DEC[fmt][unpack4(rows[:, :K // 2])]
@@ -466,10 +471,10 @@ def dequantize_mxu(rows: np.ndarray, srows: np.ndarray | None, fmt: str, K: int,
     """The matrix [N, K] (float64) that MXU rows and their scale rows stand for: w m 2^-dw Sw
     (srows None: UNIT, the elements themselves). A denormal Sw is 0 (the MXU's epilogue
     flushes it)."""
-    if fmt in A.CODES and fmt != "int8":
-        dtype = "<u2" if A.width(fmt) == 2 else np.uint8
-        w = A.decode(np.ascontiguousarray(rows).view(dtype)[:, :K], fmt).astype(np.float64)
-        return w if srows is None else w * np.ascontiguousarray(srows[:, :4]).view("<f4")
+    if fmt in FP_FORMATS:
+        from . import fp32 as F
+        w = F.ftz(elements(rows, fmt, K)).astype(np.float64)
+        return w if srows is None else w * F.ftz(np.ascontiguousarray(srows[:, :4]).view("<f4"))
     w = elements(rows, fmt, K).astype(np.float64)
     if srows is None:
         return w
@@ -496,10 +501,10 @@ def quantize_mx(W: np.ndarray, fmt: str, D: int = 128):
     N, K = W.shape
     if K % D:
         raise ValueError(f"inner dimension {K} is not a multiple of D={D}")
-    if fmt in A.CODES and fmt != "int8":
+    if fmt in FP_FORMATS:
         q, scale = A.quantize_rows(W, fmt)
-        return np.ascontiguousarray(q.astype(q.dtype.newbyteorder("<"))).view(np.uint8), \
-            np.ascontiguousarray(scale[:, None], dtype="<f4").view(np.uint8)
+        rows = np.ascontiguousarray(q, dtype=q.dtype.newbyteorder("<")).view(np.uint8)
+        return rows, pack_scales(fmt, scale)
     if fmt == "int8":
         q, Sw, dw = _int8x(W, D)
         return q.view(np.uint8), pack_scales(fmt, Sw, dw=dw)

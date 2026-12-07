@@ -147,3 +147,15 @@ def test_host_act_record(fmt):
     v, s, _ = A.unpack_rows(rows, D, fmt)
     np.testing.assert_array_equal(v.view(np.uint8) if fmt == "int8" else v, codes)
     np.testing.assert_array_equal(s, np.broadcast_to(scales[:, None], (2, kb)))
+
+
+@pytest.mark.parametrize("fmt", Q.FP_FORMATS)
+def test_host_float_weights(fmt):
+    x = np.random.default_rng(58).normal(size=(3, 384)).astype(np.float32)
+    rows, scales = Q.quantize_mxu(x, fmt)
+    sw, dw, mult = Q.unpack_scales(scales, fmt, 3)
+    np.testing.assert_array_equal(Q.pack_scales(fmt, sw), scales)
+    assert np.all(dw == 0) and np.all(mult == 1)
+    expected = Q.dequantize_mxu(rows, scales, fmt, 384)
+    got = Q.quantize(x, "mx-" + fmt)
+    np.testing.assert_array_equal(got.deq, expected)
