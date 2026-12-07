@@ -46,20 +46,26 @@ if {![file exists $marker]} {
   }
   create_bd_cell -type module -reference otpu_v80_ports accelerator
   # Generate the accelerator clocks in the reloadable PL from AMR's PL2.
-  # clk_out1 clocks the HBM AXI path (aclk), clk_out2 clocks the core (clk),
-  # and clk_out3 provides the phase-aligned 2x TMEM clock (clk_f) with
-  # matched routing to clk_out2. PF1 retains its original PL0 clock.
+  # clk_out1 (BUFG) clocks the HBM AXI path (aclk). clk_out2 uses a Versal
+  # MBUFGCE so clk_f (O1, 300 MHz) and clk (O2, 150 MHz) share one global
+  # clock tree with leaf division and minimal cross-SLR skew. PF1 retains PL0.
   set mem_clock [create_bd_cell -type ip -vlnv xilinx.com:ip:clk_wizard:* mem_clock]
   set_property -dict [list CONFIG.PRIM_SOURCE No_buffer \
-    CONFIG.CLKOUT_USED {true,true,true,false,false,false,false} \
-    CONFIG.CLKOUT_REQUESTED_OUT_FREQUENCY "$AXI_MHZ,$CORE_MHZ,$TMEM_MHZ,100,100,100,100" \
+    CONFIG.CLKOUT_USED {true,true,false,false,false,false,false} \
+    CONFIG.CLKOUT_DRIVES {BUFG,MBUFGCE,BUFG,BUFG,BUFG,BUFG,BUFG} \
+    CONFIG.CLKOUT_REQUESTED_OUT_FREQUENCY "$AXI_MHZ,$TMEM_MHZ,100,100,100,100,100" \
     CONFIG.CLKOUT_REQUESTED_PHASE {0.000,0.000,0.000,0.000,0.000,0.000,0.000} \
-    CONFIG.CLKOUT_MATCHED_ROUTING {false,true,true,false,false,false,false} \
-    CONFIG.USE_LOCKED true] $mem_clock
+    CONFIG.USE_LOCKED true \
+    CONFIG.RESET_TYPE ACTIVE_LOW] $mem_clock
+  set clk_ce_one [create_bd_cell -type inline_hdl -vlnv xilinx.com:inline_hdl:ilconstant:1.0 clk_ce_one]
+  set_property -dict [list CONFIG.CONST_WIDTH 1 CONFIG.CONST_VAL 1] $clk_ce_one
   connect_bd_net [get_bd_pins cips/pl2_ref_clk] [get_bd_pins mem_clock/clk_in1]
+  connect_bd_net [get_bd_pins cips/pl0_resetn] [get_bd_pins mem_clock/resetn]
+  connect_bd_net [get_bd_pins clk_ce_one/dout] [get_bd_pins mem_clock/clk_out2_ce]
+  connect_bd_net [get_bd_pins mem_clock/locked] [get_bd_pins mem_clock/clk_out2_clr_n]
   create_bd_cell -type ip -vlnv xilinx.com:ip:proc_sys_reset:* core_reset
-  connect_bd_net [get_bd_pins mem_clock/clk_out2] [get_bd_pins core_reset/slowest_sync_clk] [get_bd_pins accelerator/clk]
-  connect_bd_net [get_bd_pins mem_clock/clk_out3] [get_bd_pins accelerator/clk_f]
+  connect_bd_net [get_bd_pins mem_clock/clk_out2_o2] [get_bd_pins core_reset/slowest_sync_clk] [get_bd_pins accelerator/clk]
+  connect_bd_net [get_bd_pins mem_clock/clk_out2_o1] [get_bd_pins accelerator/clk_f]
   connect_bd_net [get_bd_pins mem_clock/locked] [get_bd_pins core_reset/dcm_locked]
   connect_bd_net [get_bd_pins cips/pl0_resetn] [get_bd_pins core_reset/ext_reset_in]
   connect_bd_net [get_bd_pins core_reset/peripheral_aresetn] [get_bd_pins accelerator/core_resetn]
@@ -77,7 +83,7 @@ if {![file exists $marker]} {
   connect_bd_net [get_bd_pins ctl_aclk] [get_bd_pins smartconnect_pf1/aclk1]
   connect_bd_intf_net [get_bd_intf_pins smartconnect_pf1/M01_AXI] [get_bd_intf_pins M_CTL]
   current_bd_instance /
-  connect_bd_net [get_bd_pins mem_clock/clk_out2] [get_bd_pins PF1/ctl_aclk]
+  connect_bd_net [get_bd_pins mem_clock/clk_out2_o2] [get_bd_pins PF1/ctl_aclk]
   connect_bd_intf_net [get_bd_intf_pins PF1/M_CTL] [get_bd_intf_pins accelerator/S_CTL]
   assign_bd_address -offset [expr {0x20200000000 + $BAR_OFFSET}] -range 4K \
     -target_address_space [get_bd_addr_spaces cips/CPM_PCIE_NOC_1] \
@@ -125,7 +131,7 @@ if {![file exists $marker]} {
   if {$TMEM_PMP == 1 && abs($tmem_hz - 2.0*$core_hz) > 1000} {
     error "clk_f ($tmem_hz Hz) must be 2x clk ($core_hz Hz) for TMEM_PMP=1"
   }
-  foreach pin {clk_out2 clk_out3} {
+  foreach pin {clk_out2_o1 clk_out2_o2} {
     set ph [get_property CONFIG.PHASE [get_bd_pins mem_clock/$pin]]
     if {abs($ph) > 1e-3} {error "mem_clock/$pin phase is $ph deg, expected 0.0"}
   }

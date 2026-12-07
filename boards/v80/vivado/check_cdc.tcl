@@ -17,3 +17,7 @@ set pumps [get_cells -quiet -hier -filter {ORIG_REF_NAME == otpu_pump_bank || RE
 if {![llength $pumps] || ![info exists ::otpu::ok(otpu_clk2x_tmem)] || $::otpu::ok(otpu_clk2x_tmem) != [llength $pumps]} {
   error "expected constrained 2x crossings for all [llength $pumps] pumped TMEM banks"
 }
+set mbuf [get_cells -quiet -hier -filter {REF_NAME == MBUFGCE && NAME =~ *mem_clock*}]
+if {[llength $mbuf] != 1} {
+  error "expected one MBUFGCE in mem_clock for core/TMEM leaf division, got [llength $mbuf]: $mbuf"
+}
