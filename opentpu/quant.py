@@ -271,6 +271,7 @@ NVG = 8                        # nvfp4: E4M3 groups per K-block
 MXU_FORMATS = ("int8", "int4", "fp4", "nvfp4")
 FP_FORMATS = ("fp16", "bf16", "e4m3", "e5m2")
 FOUR = ("int4", "fp4", "nvfp4")
+KT_FORMATS = ("int8", "int4", "fp4")
 MMAX = 63                      # int4 / fp4: the largest 6-bit multiplier
 DW_MAX = 255                   # an offset byte
 
@@ -519,7 +520,7 @@ QUANT_ROWS = 1 << 14    # quantize_mxu: rows per piece, so its temporaries stay 
 
 
 def quantize_mxu(W: np.ndarray, fmt: str, D: int = 128) -> tuple[np.ndarray, np.ndarray]:
-    """W [N, K] in an MXU weight format ("int8", "int4", "fp4" or "nvfp4"): the DRAM rows
+    """W [N, K] in an MXU or MMF weight format: the DRAM rows
     [N, row_bytes] (uint8) and the scale rows [N, scale_bytes] (uint8), ready to place (rows
     rs and srs bytes apart). Rows are quantized on their own, QUANT_ROWS at a time."""
     N = W.shape[0]
@@ -850,6 +851,8 @@ def kt_fits(k: int, D: int = 128) -> bool:
 def kt_pair_bytes(K: int, fmt: str, D: int = 128, wg: int = 1) -> int:
     """The pair stride of a [., K] matrix in MM KT's pairs: two groups' chunks but one, (2 KB -
     1) P (P = wg x D; docs/isa.md "K tail")."""
+    if fmt not in KT_FORMATS:
+        raise ValueError(f"KT does not support {fmt} weights")
     return 2 * grp_row_bytes(K, fmt, D, wg) - wg * D
 
 
@@ -877,6 +880,8 @@ def kt_scales(areas: np.ndarray, fmt: str, KB: int, wg: int, rsc: bool = False) 
     tail"): an odd group's entries in the order it takes its chunks, the tail block's first
     (int4 / fp4: its sub-blocks 0 and 1's multipliers also at 2 and 3, the half that meets its
     swapped activation), then blocks 0 .. KB-2; the even groups' as they are."""
+    if fmt not in KT_FORMATS:
+        raise ValueError(f"KT does not support {fmt} weights")
     areas = np.array(areas, np.uint8)
     if rsc or len(areas) < 2:
         return areas
@@ -887,8 +892,6 @@ def kt_scales(areas: np.ndarray, fmt: str, KB: int, wg: int, rsc: bool = False) 
     if fmt in ("int4", "fp4"):
         w = tail.view("<u4")
         w[:] = (w & 0xFFFFF) | (((w >> 8) & 0xFFF) << 20)
-    elif fmt != "int8":
-        raise ValueError(f"kt_scales: {fmt} has no K tail")
     areas[1::2, p:p + KB * R * sb] = np.concatenate([tail, e[:, :KB - 1]], 1).reshape(len(e), -1)
     return areas
 

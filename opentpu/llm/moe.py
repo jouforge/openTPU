@@ -186,7 +186,7 @@ class ExpertFormat:
                              f"slice's part in whole groups of {R} rows")
         self.S, self.Fs, self.Hs = S, self.Fg // S, self.Hd // S    # (a slice's rows)
         a, align = 0, max(LINE, D * grp)    # the MXU streams whole D-byte (group) chunks
-        kt = kt and grp > 1 and wformat != "nvfp4"
+        kt = kt and grp > 1 and wformat in Q.KT_FORMATS
         self.kts = [kt and Q.kt_fits(self.Hd, D)] * 2 + [   # (W_gate's own K: the model's
             kt and Q.kt_fits(max(0, min(w, self.F0 - c0)), D)       # hidden size, Hd)
             for c0, w in zip(range(0, F, self.C), self.cw)]

@@ -656,7 +656,7 @@ class Image(EmbedHost):
         # Config.KT: a matrix whose own K is the model's 2880 (22.5 D-blocks) in MM KT's pairs
         # (docs/isa.md "K tail"): q / k / v, the router and the head, and in the expert slots
         # W_gate, W_up and W_down's last part (ExpertFormat kt); not W_o (K 4096)
-        kt = lambda f, k: cfg.KT and cfg.WG > 1 and f != "nvfp4" and Q.kt_fits(k, D)  # noqa
+        kt = lambda f, k: cfg.KT and cfg.WG > 1 and f in Q.KT_FORMATS and Q.kt_fits(k, D)  # noqa
         self.kt = {name: kt(self.mf[name], nq if name == "wo" else spec.hidden)
                    for name in self.mats}
         self.kt.update(router=kt("int8", spec.hidden), head=kt(self.head_format, spec.hidden))

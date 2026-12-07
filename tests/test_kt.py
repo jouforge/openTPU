@@ -124,6 +124,8 @@ def test_kt_layout_saves_a_chunk_a_pair():
 
 
 def test_kt_refusals():
+    from opentpu import compiler as C
+
     D, KB, N, M = 32, 3, 16, 1
     rng = np.random.default_rng(5)
     x = _act(rng, M, KB, D)
@@ -154,6 +156,11 @@ def test_kt_refusals():
         I.mm(**dict(base, k0=1))
     with pytest.raises(ValueError, match="KT"):
         I.mm(**dict(base, grp=1))
+    for fmt in Q.FP_FORMATS:
+        with pytest.raises(ValueError, match="KT"):
+            I.mm(**dict(base, wf=I.WFORMATS[fmt]))
+        with pytest.raises(ValueError, match="KT"):
+            C.QTensor.weight(WA, SA, N, KB * D, fmt, D, grp=WG, kt=True)
 
 
 def test_kt_footprint_covers_the_reads():

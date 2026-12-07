@@ -368,8 +368,8 @@ class QTensor:
     @staticmethod
     def weight(data, scale, n: int, k: int, fmt: str, D: int, grp: int = 1, kt: bool = False,
                **kw) -> "QTensor":
-        """The descriptor of an [n, k] matrix in MXU format `fmt` ("int8", "int4", "fp4",
-        "nvfp4", opentpu/quant.py quantize_mxu's rows): element rows row_bytes apart, scale rows
+        """The descriptor of an [n, k] matrix in format `fmt` (quantize_mxu in opentpu/quant.py):
+        element rows row_bytes apart, scale rows
         scale_bytes apart; grouped for a machine of WG `grp` (quant.quantize_grouped: groups of
         quant.grp_r(fmt, grp) rows), groups grp_row_bytes and their scale areas
         grp_scale_bytes apart; kt: the groups in MM KT's pairs, kt_pair_bytes apart."""

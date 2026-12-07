@@ -36,9 +36,8 @@ class Output:
 
 
 class Weight:
-    """`fmt`: an MXU format, "int8", "int4", "fp4" or "nvfp4" (a per-row fp32 scale and
-    power-of-two block offsets under it; opentpu/quant.py, docs/isa.md "Weight formats"). A
-    slice's part (sharded by rows or columns) is quantized on its own."""
+    """Weight matrix in an MXU format. Typed targets also take fp16, bf16, e4m3 and e5m2.
+    Each slice quantizes its shard independently (docs/isa.md, Weight formats and MMF)."""
 
     def __init__(self, array, shard: int | None = None, fmt: str = "int8"):
         a = np.asarray(array, dtype=np.float32)

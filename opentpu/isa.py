@@ -517,7 +517,8 @@ def mm(sa, ssa, out, n, kb, rs, ors, m, ab, srs, unit=False, acc=False, rmax=Fal
     """MM (docs/isa.md). With `ascale` (a TMEM address; needs unit and acc) the old accumulator
     is first multiplied by a per-row factor: y = T[out] * T[ascale + j] + a.w (the
     flash-attention rescale, done in the MXU epilogue). The address travels in the (unused)
-    scale field. `wf`: the streamed weights' format (W8, W4I, W4F, WNV). `pair` (4-bit only):
+    scale field. `wf`: streamed weight format from WFORMATS. A floating activation or weight
+    selects MMF. `pair` (4-bit only):
     column reuse, ACT row j + m carries the odd K-blocks of row j ("Column reuse"). `k0`: the
     MM's first block within the scale rows at `ssa` (each row starts with its Sw). `rsc`: the
     scale rows are Sw alone (one word a row: the K cache). `grp`: the operand's rows a group, 1
@@ -544,7 +545,7 @@ def mm(sa, ssa, out, n, kb, rs, ors, m, ab, srs, unit=False, acc=False, rmax=Fal
     _check(0 < grp < 1 << 15 and grp & (grp - 1) == 0, f"MM: {grp} rows a group")
     # (RMAX and ASCALE on a group: GALL machines only, the simulator's check)
     _check(grp == 1 or not pair, "MM: groups take no PAIR")
-    _check(not kt or (grp > 1 and k0 == 0 and wf != WNV and rs % 2 == 0),
+    _check(not kt or (grp > 1 and k0 == 0 and wf in (W8, W4I, W4F) and rs % 2 == 0),
            f"MM: KT needs groups, k0 0, an int8 / int4 / fp4 operand and an even rs ({rs})")
     _check(hld % 1024 == 0 and 0 <= hld >> 10 < 1 << (31 - MM_HLD), f"MM: SPL offset {hld}")
     _check(not hld or (kb in (2, 3) and grp > 1 and wf == W8 and rsc and not unit and k0 == 0
