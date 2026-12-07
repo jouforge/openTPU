@@ -134,8 +134,9 @@ if {![file exists $marker]} {
   set pump_xdc $root/boards/ypcb-00338/constraints/otpu_clk2x.tcl
   add_files -fileset constrs_1 -norecurse $pump_xdc
   set_property -dict [list PROCESSING_ORDER LATE USED_IN_SYNTHESIS false] [get_files $pump_xdc]
-  set_property STEPS.OPT_DESIGN.TCL.PRE $root/boards/v80/vivado/check_cdc.tcl [get_runs impl_1]
+  # Selecting a strategy resets per-step properties, including Tcl hooks.
   set_property strategy Performance_Auto_3 [get_runs impl_1]
+  set_property STEPS.OPT_DESIGN.TCL.PRE $root/boards/v80/vivado/check_cdc.tcl [get_runs impl_1]
   if {$amr_project ne ""} {
     set_property STEPS.INIT_DESIGN.TCL.PRE $root/boards/v80/vivado/noc_effort.tcl [get_runs impl_1]
     set_property STEPS.PLACE_DESIGN.ARGS.NO_NOC_OPT true [get_runs impl_1]
@@ -177,8 +178,16 @@ if {$amr_project ne "" && ([get_property PROGRESS [get_runs impl_1]] ne "100%" |
     [get_property NEEDS_REFRESH [get_runs impl_1]])} {
   seed_amr_noc $v80_python $v80_noc_tool $v80_ref_ncr $v80_ref_bd $out $proj_dir
 }
+set check_cdc $root/boards/v80/vivado/check_cdc.tcl
+if {[get_property STEPS.OPT_DESIGN.TCL.PRE [get_runs impl_1]] ne $check_cdc} {
+  error "missing V80 clock and CDC checks before opt_design"
+}
 finish impl_1 $jobs write_device_image
 open_run impl_1
+set bufs [get_cells -quiet -hier -filter {IS_PRIMITIVE && REF_NAME =~ *BUFG*}]
+set outs [get_pins -quiet -of_objects $bufs -filter {DIRECTION == OUT}]
+set roots [get_nets -quiet -of_objects $outs -filter {CLOCK_DELAY_GROUP == otpu_tmem}]
+if {[llength $roots] != 2} {error "expected both routed TMEM clock nets in otpu_tmem, found $roots"}
 report_timing_summary -report_unconstrained -file $out/reports/timing.rpt
 report_route_status -file $out/reports/route.rpt
 report_drc -file $out/reports/drc.rpt
