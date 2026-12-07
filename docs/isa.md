@@ -520,10 +520,11 @@ The VPU and TMEM continue to operate on FP32 words.
 A machine with QONCE (`[arch] QONCE = true`, `Config.QONCE`, CAPS2 bit24; it needs the wait
 entries, SEQ_WC) keeps a quantized operand in DRAM and loads it back into ACT RAM without
 quantizing it again: the expert-major prefill's router QACT stores each token's row once, and
-every expert run that takes the token loads it (opentpu.llm.moe em_q). A row in DRAM is
+every expert run that takes the token loads it (opentpu.llm.moe em_q). An INT8 row in DRAM is
 `qrow_bytes(KB, D) = KB*D + 8*KB` bytes: its `KB` blocks' `D` bytes as ACT RAM holds them, then
 `KB` records of `QREC = 8` bytes, block `k`'s at `KB*D + 8k`: its scale `S` (fp32, little-endian)
-and its four sub-block offsets `d` (a byte each).
+and its four sub-block offsets `d` (a byte each). For floating rows, use the plane sizes
+and format record in “Typed stationary operands and MMF” above.
 
 - **QACT flag `ST`**: as QACT, and row `r`'s bytes and records to DRAM at `R[rc] + w3 + r*w7` in
   the same pass (`DUP`'s copies are not stored).
@@ -964,16 +965,16 @@ are undefined), like an out-of-range address.
 
 **Semantics.** An entry is two words: the counts' word, seven 4-bit counts `k_j = w0[4j+3:4j]`
 (bit 28 FOLLOW, below; bits 29..31 are 0), and the VPU mask's word, `vmask = w1[30:0]` (bit 31
-is 0). The units are U0 DMA (`LD ST DSTEP STREAM WAITW`), U1 MXU (`MM`), U2 quantizer (`QACT
+is 0). The units are U0 DMA (`LD ST LDA DSTEP STREAM WAITW`), U1 MXU (`MM MMF`), U2 quantizer (`QACT
 QST`), U3 VPU (`VOP`), U4 collective (`BAR GATHER RLD`); control instructions (`NOP HALT LI ADDI
 LOOP`) have no entry that matters.
-- `k_j > 0`, j = 0, 1, 2, 4: the instruction does not start (an `MM`: is not released to read
+- `k_j > 0`, j = 0, 1, 2, 4: the instruction does not start (an MXU instruction: is not released to read
   the ACT RAM and write TMEM) until the `k_j`-th last instruction of unit Uj before it in program
   order has completed, and with it every older instruction of Uj. These units start their
   instructions in program order and complete them in order.
-- `k_5`, `k_6`: the same for an `MM`'s weight stream (its DRAM reads), on U0 and U2.
+- `k_5`, `k_6`: the same for the MXU instruction's weight stream (its DRAM reads), on U0 and U2.
 - `k_3` is 0: the VPU's waits are the mask. Bit `r - 1` of `vmask` (r = 1..31): the instruction
-  does not start (an `MM`: is not released) until the r-th last `VOP` before it has completed.
+  does not start (an MXU instruction: is not released) until the r-th last `VOP` before it has completed.
   The VPU starts the oldest of its instructions whose waits are met, so `VOP`s complete out of
   order: the mask names each `VOP` the instruction depends on (a `VOP`'s own included), not the
   nearest and all older.
