@@ -134,6 +134,10 @@ otpu-diag --dev "$OTPU_DEV" --only mem --mem full
 otpu-selftest --dev "$OTPU_DEV" --model qwen3
 ```
 
+For images advertising ACTFMT, the self-test's formats stage writes and reloads
+each activation encoding and checks all 40 activation/weight pairs. It compares
+the stored row bytes and FP32 matrix results with the ISA simulator.
+
 The repository's qualification tool records and compares a digest of every
 logits vector. Use these revisions of the publishers' original checkpoints.
 Under `models/<checkpoint>/`, keep the tokenizer, configuration, weight index

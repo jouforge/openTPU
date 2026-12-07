@@ -34,35 +34,10 @@ def test_typed_spill(have_verilator):
     assert t[0][1024] == ref.tmem[1024] == 0x80000000
 
 
-def mixed_program(cfg):
-    rows, n, kb, D = cfg.MCOLS + 1, max(3, 2 * cfg.WG + 1), 2, cfg.D
-    rng = np.random.default_rng(58)
-    x = rng.normal(size=(rows, kb * D)).astype(np.float32)
-    weights = rng.normal(size=(n, kb * D)).astype(np.float32)
-    dram = np.zeros(cfg.DRAM_BYTES, np.uint8)
-    dram[:x.nbytes] = x.ravel().view(np.uint8)
-    dst, src, spill, stride = 8192, 32768, 16384, 1024
-    prog = [I.ld(0, 0, x.size)]
-    expect = {}
-    for af in A.CODES:
-        prog.extend([I.qact(0, rows, 0, kb, kb * D, afmt=af, store=(spill, stride)),
-                     I.lda(spill, rows, kb, kb, stride, afmt=af)])
-        for fmt, wf in I.WFORMATS.items():
-            q, sc = Q.quantize_grouped(weights, fmt, cfg.WG, D, at=src if cfg.CHASH else None)
-            sb = src + q.nbytes
-            dram[src:sb] = q.ravel()
-            dram[sb:sb + sc.nbytes] = sc.ravel()
-            prog.append(I.mm(src, sb, dst, n, kb, q.shape[1], n, rows, kb, sc.shape[1],
-                             wf=wf, afmt=af, grp=Q.grp_r(fmt, cfg.WG)))
-            expect[(af, fmt)] = dst
-            dst += n * rows
-            src = (sb + sc.nbytes + 1023) & ~1023
-    return prog + [I.halt()], dram, expect, x @ weights.T
-
-
 @pytest.mark.parametrize("v80", [False, True], ids=["rows", "v80-wg8"])
 def test_mixed_mxu(have_verilator, v80):
     from opentpu import target as T
+    from opentpu.host.checks import mixed_program
 
     cfg = Config(D=32, MCOLS=4, ACT_ROWS=8, LANES=8, ACTFMT=True, QONCE=True, SEQ_WC=True)
     ua = {"SEQ_WC": 1, "WIN": 16, "QUANT_SWW": 4, "QUANT_PW": 2}
@@ -71,7 +46,8 @@ def test_mixed_mxu(have_verilator, v80):
         ua = T.sim_uarch("v80")
     prog, dram, expect, approximate = mixed_program(cfg)
     m = Machine(cfg, [prog], [dram.copy()]).run().slices[0]
-    _, actual, _ = rtlsim.run(cfg, [prog], [dram.copy()], uarch=ua, axi=v80, stall=25)
+    image, actual, _ = rtlsim.run(cfg, [prog], [dram.copy()], uarch=ua, axi=v80, stall=25)
+    np.testing.assert_array_equal(image[0][:len(dram)], m.dram[:len(dram)])
     for pair, base in expect.items():
         idx = base + np.arange(approximate.size)
         ref = m.tmem[idx]

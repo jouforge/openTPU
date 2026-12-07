@@ -21,6 +21,7 @@ Stages stop at the first failure, with a hint. Each builds on the previous one:
   7 bandwidth  host <-> card DMA rate
   8 kernel     a program using every unit, and one of partial DRAM writes from the
                accelerator (QST bytes, short stores), compared with the ISA simulator bit for bit
+    formats    on ACTFMT hardware, typed QACT ST, LDA and all 40 MXU operand pairs
   9 vops       RDOT / OUTER / LOG2 (the VPU functions of Qwen3.5's DeltaNet layers) against
                the ISA simulator; a bitstream without them passes with a note, unless --model
                names Qwen3.5. Then otpu-diag's reduction and RDOT / OUTER / LOG2 programs
@@ -48,7 +49,7 @@ from opentpu.host import regs as R
 from opentpu.host.board import (CH_BYTES, ID_OTPU, R_ID, R_SCRATCH, R_STATUS, ST_CALIB0,
                                 ST_CALIB1, Board, SimTransport, XdmaTransport, config_summary,
                                 default_dev, device_config, open_transport)
-from opentpu.host.checks import (address_lines, bandwidth, channel_patterns, masked_program,
+from opentpu.host.checks import (address_lines, bandwidth, channel_patterns, masked_program, mixed_program,
                                  model_check, partial_writes, pattern_test, run_demo,
                                  stream_check, vops_check)
 
@@ -81,6 +82,8 @@ HINTS = {
                  "on Gen2 ones).",
     "kernel": "The accelerator computed something different from the ISA simulator: run the "
               "same program on the RTL model (tests/test_board.py) and compare the counters.",
+    "formats": "Run tests/test_actformat.py with the same target and compare the reported "
+               "DRAM byte against its QACT ST record or FP32 result.",
     "vops": "On register map 3 or later the VPU computes RDOT / OUTER / LOG2 wrong: run "
             "otpu-diag (the vpu-new group) and the same programs on the board model "
             "(tests/test_board.py). Older maps: Qwen3.5 needs them, which bitstreams built "
@@ -272,6 +275,11 @@ def main(argv=None, transport=None) -> int:
                      f"partial writes: {msg2} (b_writes={st2['b_writes']}, "
                      f"a_writes={st2['a_writes']})")
 
+    def formats():
+        prog, img, bases, _ = mixed_program(cfg)
+        ok, msg, _ = run_demo(board, cfg, prog, img)
+        return ok, f"{len(bases)} MXU operand pairs, typed QACT ST and LDA: {msg}"
+
     def vops():
         from opentpu.llm import load_spec, model_dir
         qwen35 = bool(a.model) and \
@@ -296,6 +304,8 @@ def main(argv=None, transport=None) -> int:
     r.stage("pattern", pattern)
     r.stage("bandwidth", bw)
     r.stage("kernel", kernel)
+    if cfg and cfg.ACTFMT:
+        r.stage("formats", formats)
     r.stage("vops", vops)
     r.stage("stream", stream)
     if a.model:

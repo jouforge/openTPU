@@ -57,6 +57,47 @@ def demo_program(cfg=None) -> list:
     ]
 
 
+def mixed_program(cfg):
+    """The ACTFMT self-test image and program, output bases by operand pair, and dense reference.
+    Keep every QACT ST row and MM result in DRAM for run_demo's byte-for-byte comparison."""
+    from opentpu import actformat as A, quant as Q
+
+    D, kb = cfg.D, 2
+    rows, n = min(cfg.act_rows, cfg.MCOLS + 1, 9), max(3, min(2 * cfg.WG + 1, 33))
+    rng = np.random.default_rng(58)
+    x = rng.normal(size=(rows, kb * D)).astype(np.float32)
+    weights = rng.normal(size=(n, kb * D)).astype(np.float32)
+    img = np.zeros(min(cfg.DRAM_BYTES, PROG_AT), np.uint8)
+    img[:x.nbytes] = x.ravel().view(np.uint8)
+    spill = -(-x.nbytes // I.QALIGN) * I.QALIGN
+    stride = -(-I.qrow_bytes(kb, D, "fp16") // I.QALIGN) * I.QALIGN
+    align = max(cfg.WG * D, I.QALIGN)
+    src = -(-(spill + len(A.CODES) * rows * stride) // align) * align
+    packed = {}
+    for fmt in I.WFORMATS:
+        q, sc = Q.quantize_grouped(weights, fmt, cfg.WG, D, at=src if cfg.CHASH else None)
+        sb = src + q.nbytes
+        img[src:sb] = q.ravel()
+        img[sb:sb + sc.nbytes] = sc.ravel()
+        packed[fmt] = src, sb, q.shape[1], sc.shape[1]
+        src = -(-(sb + sc.nbytes) // align) * align
+    prog = [I.ld(0, 0, x.size)]
+    bases = {}
+    dst = x.size
+    for af in A.CODES:
+        prog.extend([I.qact(0, rows, 0, kb, kb * D, afmt=af, store=(spill, stride)),
+                     I.lda(spill, rows, kb, kb, stride, afmt=af)])
+        spill += rows * stride
+        for fmt, wf in I.WFORMATS.items():
+            data, scale, rs, srs = packed[fmt]
+            prog.append(I.mm(data, scale, dst, n, kb, rs, n, rows, kb, srs,
+                             wf=wf, afmt=af, grp=Q.grp_r(fmt, cfg.WG)))
+            bases[af, fmt] = dst
+            dst += n * rows
+    prog.extend([I.st(src, x.size, dst - x.size), I.halt()])
+    return prog, img, bases, x @ weights.T
+
+
 def masked_program() -> list:
     """Many partial DRAM writes from the accelerator: QST byte writes (dense and strided) and
     short word-masked stores at every alignment. The board's DDR3 has no data-mask pins, so
