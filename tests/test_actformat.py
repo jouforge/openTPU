@@ -118,7 +118,17 @@ def test_float_epilogue(have_verilator):
     for acc, alpha in ((False, None), (True, None), (True, 2048)):
         prog.append(I.mm(8192, 0, dst, n, 1, q.shape[1], rs, m, 0, 0, unit=True, acc=acc,
                          ascale=alpha, wf=I.WBF, grp=wg, afmt="fp16", rmax=True))
-    prog.append(I.halt())
+    # Switch arrays on one accumulator, with both stationary operands live.
+    iw = 32768
+    qi, si = Q.quantize_grouped(w, "int8", wg, D, at=iw)
+    sc = iw + qi.nbytes
+    dram[iw:sc] = qi.ravel()
+    dram[sc:sc+si.nbytes] = si.ravel()
+    prog.append(I.qact(0, m, 1, 1, D))
+    im = I.mm(iw, sc, dst, n, 1, qi.shape[1], rs, m, 1, si.shape[1], grp=wg, acc=True)
+    fm = I.mm(8192, 0, dst, n, 1, q.shape[1], rs, m, 0, 0, unit=True, wf=I.WBF,
+              grp=wg, afmt="fp16", acc=True, rmax=True)
+    prog.extend([im, im, fm, im, fm, I.halt()])
     ref = Machine(cfg, [prog], [dram.copy()]).run().slices[0]
     _, t, _ = rtlsim.run(cfg, [prog], [dram.copy()], uarch=T.sim_uarch("v80"), axi=True, stall=25)
     np.testing.assert_array_equal(t[0][dst:dst+m*rs+m], ref.tmem[dst:dst+m*rs+m])
