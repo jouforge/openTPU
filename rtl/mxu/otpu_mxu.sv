@@ -214,6 +214,12 @@ module otpu_mxu
   input  logic [WG-1:0][4:0][$clog2(DEPTH)-1:0] p_slot,
   input  logic [WG-1:0][(D*8 >> QB)-1:0] p_d,
   input  logic [WG-1:0][$clog2(DEPTH)+1:0] p_cnt,
+  // The floating array's grouped reader shares the chunk FIFO. A reserved
+  // entry returns in order two clocks after the complete entry is popped.
+  input  logic                  fp_mode, fp_req,
+  input  logic [DWA-1:0]        fp_addr,
+  output logic                  fp_gnt, fp_valid,
+  output logic [MCOLS*D*8-1:0]  fp_data,
   // TMEM (read port for ACC, write port)
   output logic [LANES-1:0]        t_ren,
   output logic [LANES-1:0][31:0]  t_raddr,
@@ -759,7 +765,8 @@ module otpu_mxu
   // KT: an even group's last advance keeps its chunk (T_p, the odd group's first) unless it is
   // the command's last (ktt): the chunk FIFO frees on fpop_f, the scale FIFO on fpop
   wire ktt      = c_kt && !c_odd && !c_l1 && last_k;
-  wire fpop_f   = fpop && !ktt;
+  wire fp_pop   = GA && fp_mode && f_count != 0;
+  wire fpop_f   = (fpop && !ktt) || fp_pop;
   logic fpz;                                // fpop_f as the issuer frees it (WA: AW cycles late)
   if (AW > 0) begin : g_fz
     logic [AW-1:0] fq;
@@ -858,8 +865,9 @@ module otpu_mxu
   assign b_req  = go_iss && need_b;
   // not gated with b_req: the address (and the slice's parity of it) does not wait for b_gnt
   assign b_addr = chunk_addr >> 2;
-  assign w_req  = go_iss && need_w;
-  assign w_addr = chunk_addr >> 2;
+  assign fp_gnt = GA && fp_mode && w_gnt && (WA ? occz : occ) < (PW+1)'(DEPTH);
+  assign w_req  = (go_iss && need_w) || (fp_req && fp_gnt);
+  assign w_addr = fp_mode ? fp_addr : DWA'(chunk_addr >> 2);
   assign w_slot = XPOST ? i_slot : '0;
   assign w_one  = 1'b0;                     // (every chunk a group's: all its lanes)
   assign a_req  = go_iss && need_a;
@@ -1232,9 +1240,9 @@ module otpu_mxu
           if (w_bv[c]) for (int g = 0; g < FG; g++) tl[c][g] <= tl[c][g] + 1'b1;
         for (int c = 0; c < MCOLS; c++)
           lc[c] <= lc[c] + (w_bv[c] ? 1'b1 : 1'b0) - (f_cpl ? 1'b1 : 1'b0);
-        if (pop) begin
-          if (last_k && !last_g) rdl <= {(MCOLS - 1) * FG{f_head}};
-          else if (cdone && !ktt)                      // (KT: T_p stays the head)
+        if (pop || fp_pop) begin
+          if (!fp_pop && last_k && !last_g) rdl <= {(MCOLS - 1) * FG{f_head}};
+          else if (fp_pop || (cdone && !ktt))          // KT keeps T_p at the head
             for (int c = 1; c < MCOLS; c++) for (int g = 0; g < FG; g++)
               rdl[c][g] <= rdl[c][g] + 1'b1;
         end
@@ -1293,9 +1301,9 @@ module otpu_mxu
         lk <= p_cnt; rdl <= '0;
       end else begin
         if (f_cpl) for (int c = 0; c < MCOLS; c++) lk[c] <= lk[c] + 1'b1;
-        if (pop) begin
-          if (last_k && !last_g) rdl <= {(MCOLS - 1) * FG{f_head}};
-          else if (cdone && !ktt)                      // (KT: T_p stays the head)
+        if (pop || fp_pop) begin
+          if (!fp_pop && last_k && !last_g) rdl <= {(MCOLS - 1) * FG{f_head}};
+          else if (fp_pop || (cdone && !ktt))          // KT keeps T_p at the head
             for (int c = 1; c < MCOLS; c++) for (int g = 0; g < FG; g++)
               rdl[c][g] <= rdl[c][g] + 1'b1;
         end
@@ -1378,6 +1386,8 @@ module otpu_mxu
               localparam int K = SPC * m + r;
               if (K < D) begin : g_b
                 assign wdm[8*r +: 8] = sd[8*wa_byte(K) +: 8];
+                if (OR) assign wl[c][8*wa_byte(K) +: 8] = rdm[8*r +: 8];
+                else always_ff @(posedge clk) wl[c][8*wa_byte(K) +: 8] <= rdm[8*r +: 8];
                 otpu_skew #(.W(8), .N(wa_t(K / BPS) - SM)) u_e (.clk, .en(1'b1),
                                                                 .d(rdm[8*r +: 8]),
                                                                 .q(wsk[c][wa_byte(K)]));
@@ -1387,9 +1397,8 @@ module otpu_mxu
             end
             (* keep_hierarchy = "yes" *)
             otpu_ram_1r1w #(.W(FB), .N(DEPTH), .OREG(OR), .STYLE("ultra")) u_fd (
-              .clk, .we(v1[c]), .wa(s1[c][m % FG]), .wd(wdm), .re(1'b1), .ra(ar[DL]), .rd(rdm));
+              .clk, .we(v1[c]), .wa(s1[c][m % FG]), .wd(wdm), .re(1'b1), .ra(fp_mode ? ar[0] : ar[DL]), .rd(rdm));
           end
-          assign wl[c] = '0;
 `ifndef SYNTHESIS
           // no write lands in an entry a column still reads (av: a pop k cycles ago, its entry
           // at ar[k]): the issuer reuses no entry freed in the last AW cycles (occz)
@@ -1508,6 +1517,14 @@ module otpu_mxu
       assign w0c[c] = w0;
     end
   end
+  logic fp_pop_q;
+  always_ff @(posedge clk) begin
+    fp_pop_q <= !rst && fp_pop;
+    fp_valid <= !rst && fp_pop_q;
+  end
+  if (WA) assign fp_data = w0c;             // UltraRAM OREG is the second edge
+  else always_ff @(posedge clk) fp_data <= w0c;
+
   // S0: the popped chunk, its ACT RAM block and records, its scale entry
   always_ff @(posedge clk) begin
     pg0 <= c_pg;
@@ -3122,6 +3139,10 @@ module otpu_mxu
       // group's last keeps its chunk, T_p, for the odd group's first: ktt)
       if (fpop_f) f_head <= f_head + 1;
       if (fpop && !c_unit) s_head <= s_head + 1;
+      if (fp_pop) begin
+        f_rd <= f_rd + 1'b1;
+        for (int g = 0; g < FG; g++) f_rdl[g] <= f_rdl[g] + 1'b1;
+      end
       if (pop) begin
         if (last_g) begin
           c_left <= c_left - 1; c_lz <= (c_left == 32'd1); c_l1 <= (c_left == 32'd2);

@@ -731,6 +731,9 @@ module otpu_slice
   logic [7:0] int_grp;
   logic [MCOLS-1:0] int_ren, int_hi;
   assign act_rhi = fp_busy ? '0 : int_hi;
+  logic fp_wreq, fp_wgnt, fp_wvalid;
+  logic [WA-1:0] fp_waddr;
+  logic [MCOLS*D*8-1:0] fp_wdata;
   logic int_breq;
   logic [WA-1:0] int_baddr;
   logic [ULANES-1:0] int_tre, int_twe;
@@ -743,16 +746,21 @@ module otpu_slice
     logic [7:0] fp_grp;
     logic [MCOLS-1:0] fp_ren;
     logic [WA-1:0] fp_baddr;
-    logic [31:0] fp_addr, fp_data;
+    logic [31:0] fp_addr, fp_data, fp_vaddr;
+    logic [MCOLS-1:0] fp_vwe;
+    logic [MCOLS-1:0][31:0] fp_vdata;
     otpu_mx_issue #(.QD(MXU_QD)) u_issue (
       .clk, .rst(rst_mxu), .start(ustart[U_MXU]), .go(urel), .cmd(ucmd[U_MXU]),
       .rdy(r_mxu), .done(d_mxu), .head(mx_cmd), .int_start(mx_start), .int_go(mx_go),
       .fp_start, .fp_busy, .int_rdy(mx_rdy), .int_done(mx_done), .fp_done);
-    otpu_mxf #(.D(D), .MCOLS(MCOLS), .WG(WG), .AW(AW), .ASK(ACT_ASK), .CHASH(CHASH)) u_fp (
+    otpu_mxf #(.D(D), .MCOLS(MCOLS), .ROWS(ACT_ROWS), .TL(ULANES), .WG(WG), .AW(AW), .ASK(ACT_ASK), .CHASH(CHASH)) u_fp (
       .clk, .rst(rst_mxu), .start(fp_start), .cmd(mx_cmd), .done(fp_done),
       .act_blk(fp_blk), .act_grp(fp_grp), .act_ren(fp_ren), .act_low(act_rdata),
-      .act_high(act_rhigh), .act_scale(act_rscale), .b_req(fp_breq), .b_addr(fp_baddr),
+      .act_high(act_rhigh), .act_scale(act_rscale),
+      .w_req(fp_wreq), .w_gnt(fp_wgnt), .w_addr(fp_waddr), .w_valid(fp_wvalid), .w_data(fp_wdata),
+      .b_req(fp_breq), .b_addr(fp_baddr),
       .b_gnt(mxu_bgnt), .b_rvalid(b_rvalid_i && !b_rtag_i), .b_rdata(b_rdata_i),
+      .v_we(fp_vwe), .v_addr(fp_vaddr), .v_data(fp_vdata),
       .t_re(fp_re), .t_we(fp_we), .t_addr(fp_addr), .t_data(fp_data),
       .t_take(r_en[P_MXU][0]), .t_lost(tm_lost[P_MXU]), .t_gnt(gnt[G_MXU]), .t_q(r_data[P_MXU][0]));
     assign act_rblk = fp_busy ? fp_blk : int_blk;
@@ -762,9 +770,17 @@ module otpu_slice
     assign mxu_baddr = fp_busy ? fp_baddr : int_baddr;
     assign mxu_ren = fp_busy ? ULANES'(fp_re) : int_tre;
     assign mxu_raddr = fp_busy ? (ULANES*32)'(fp_addr) : int_rad;
-    assign mxu_wen = fp_busy ? ULANES'(fp_we) : int_twe;
-    assign mxu_waddr = fp_busy ? (ULANES*32)'(fp_addr) : int_wad;
-    assign mxu_wdata = fp_busy ? (ULANES*32)'(fp_data) : int_wd;
+    for (genvar l = 0; l < ULANES; l++) begin : g_write
+      if (l < MCOLS) begin : g_fp
+        assign mxu_wen[l] = fp_busy ? (l == 0 && fp_we) || fp_vwe[l] : int_twe[l];
+        assign mxu_waddr[l] = fp_busy ? (l == 0 && fp_we ? fp_addr : fp_vaddr+l) : int_wad[l];
+        assign mxu_wdata[l] = fp_busy ? (l == 0 && fp_we ? fp_data : fp_vdata[l]) : int_wd[l];
+      end else begin : g_int
+        assign mxu_wen[l] = !fp_busy && int_twe[l];
+        assign mxu_waddr[l] = int_wad[l];
+        assign mxu_wdata[l] = int_wd[l];
+      end
+    end
     for (genvar b = 0; b < LANES; b++) begin : g_bank
       assign rq_b[P_MXU][b] = fp_busy ? fp_re && (fp_addr % LANES == b) : int_rben[b];
       assign r_bad[P_MXU][b] = fp_busy ? fp_addr : int_rbad[b];
@@ -772,7 +788,7 @@ module otpu_slice
   end else begin : g_mxi
     assign mx_cmd = ucmd[U_MXU];
     assign mx_start = ustart[U_MXU], mx_go = urel, r_mxu = mx_rdy, d_mxu = mx_done;
-    assign fp_busy = 1'b0;
+    assign fp_busy = 1'b0, fp_wreq = 1'b0, fp_waddr = '0;
     assign act_rblk = int_blk, act_rgrp = int_grp, act_ren = int_ren;
     assign mxu_breq = int_breq, mxu_baddr = int_baddr;
     assign mxu_ren = int_tre, mxu_raddr = int_rad;
@@ -794,6 +810,8 @@ module otpu_slice
     .a_req(mxu_areq), .a_addr(mxu_aaddr), .a_gnt(mxu_agnt), .a_rvalid, .a_rdata,
     .b_req(int_breq), .b_addr(int_baddr), .b_gnt(mxu_bgnt && !fp_busy), .b_rvalid(b_rvalid_i && !b_rtag_i && !fp_busy),
     .b_rdata(b_rdata_i),
+    .fp_mode(fp_busy), .fp_req(fp_wreq), .fp_addr(fp_waddr), .fp_gnt(fp_wgnt),
+    .fp_valid(fp_wvalid), .fp_data(fp_wdata),
     .w_req(mxu_pwreq), .w_addr(mxu_pwaddr), .w_gnt(WG > 1 && pw_rdy),
     .w_bv((WG > 1) ? pw_bv[WG-1:0] : '0),
     .w_bd(pw_bd[WG*D*8-1:0]),

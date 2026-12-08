@@ -148,12 +148,12 @@ def test_host_float_weights(fmt):
 
 
 def test_mmf_window(have_verilator):
-    """Cross an eight-tile window and all six-sum rotations, including a shared K tail."""
+    """Cross a 16-tile window and all six-sum rotations, including a shared K tail."""
     from opentpu import target as T
 
     cfg = T.config("v80", DRAM_BYTES=1 << 22)
     d, wg, kb = cfg.D, cfg.WG, 4
-    n, m = 8 * cfg.MCOLS + 3, 2
+    n, m = 16 * cfg.MCOLS + 3, 2
     rng = np.random.default_rng(128)
     x = rng.normal(size=(m, kb * d)).astype(np.float32)
     w = rng.normal(size=(n, kb * d)).astype(np.float32)
@@ -162,7 +162,7 @@ def test_mmf_window(have_verilator):
     dram[:x.nbytes] = x.ravel().view(np.uint8)
     prog = [I.ld(0, 0, x.size), I.qact(0, m, 0, kb, kb * d, afmt="fp16")]
     dst, stride = 4096, n + 3
-    for fmt, base in (("fp16", 1 << 16), ("fp4", 1 << 18)):
+    for fmt, base in (("fp16", 1 << 16), ("fp4", 1 << 19)):
         tail = fmt == "fp4"
         data, scales = Q.quantize_grouped(w, fmt, wg, d)
         if tail:
@@ -180,3 +180,28 @@ def test_mmf_window(have_verilator):
     ref = Machine(cfg, [prog], [dram.copy()]).run().slices[0]
     actual, _, _ = rtlsim.run(cfg, [prog], [dram.copy()], uarch=T.sim_uarch("v80"), axi=True, stall=25)
     np.testing.assert_array_equal(actual[0], ref.dram)
+
+
+def test_mmf_full_rate(have_verilator):
+    """A 256-vector burst fills the 128 x 8 array and reuses two weight chunks per tile."""
+    from opentpu import target as T
+
+    cfg = T.config("v80", DRAM_BYTES=1 << 22)
+    m, n, d = cfg.act_rows, 16 * cfg.MCOLS, cfg.D
+    rng = np.random.default_rng(1024)
+    x, w = (rng.normal(size=(rows, d)).astype(np.float32) for rows in (m, n))
+    base, dst = 1 << 16, 4096
+    data, _ = Q.quantize_grouped(w, "fp16", cfg.WG, d, at=base)
+    dram = np.zeros(base + data.size, np.uint8)
+    dram[:x.nbytes] = x.ravel().view(np.uint8)
+    dram[base:] = data.ravel()
+    prog = [I.ld(0, 0, x.size), I.qact(0, m, 0, 1, d, afmt="fp16"),
+            I.mm(base, 0, dst, n, 1, data.shape[1], n, m, 0, 0, wf=I.WHALF, unit=True,
+                 grp=cfg.WG, afmt="fp16"), I.halt()]
+    ref = Machine(cfg, [prog], [dram.copy()]).run().slices[0]
+    _, t, stats = rtlsim.run(cfg, [prog], [dram.copy()], uarch=T.sim_uarch("v80"), axi=True,
+                             stall=25, trace=True, plusargs=["+mxf_profile"])
+    np.testing.assert_array_equal(t[0][dst:dst+m*n], ref.tmem[dst:dst+m*n])
+    vectors = m*n // cfg.MCOLS
+    last_stage = (d-1) // 6 * 6
+    assert f"MMF issued={vectors} full={vectors-last_stage} chunks={2*n//cfg.WG}" in stats["trace"]
