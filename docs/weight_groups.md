@@ -51,6 +51,22 @@ With the memory's channel hash (`CHASH`, every FPGA target) a chunk's rows are s
 hash's order, row j at lane `j ^ h(chunk)`, so that channel c's beat is column c's row and
 nothing permutes a chunk on the way in (`quant.hash_rows`).
 
+**Versal three-term dot products.** The V80 reads this same grouped layout.
+For three successive K positions, the lane supplies three packed weight bytes
+and the ACT bank supplies the three corresponding activations. For
+INT4, FP4 and NVFP4, the three low nibbles belong to output row `2l` and
+the three high nibbles to row `2l+1` within the group. Decode each nibble
+before the dot product (signed INT4 or the FP4 codebook). Broadcast the
+activation triple to two DSP58s and retain the two sums separately for the
+rows' scales. For INT8, each byte belongs to a single row. The shared
+datapath takes its unsigned low nibble and signed high nibble and combines
+their dot products as `lo + 16 * hi`.
+
+Each 16-element chain has groups of 3, 3, 3, 3, 3 and 1. The RTL supplies two
+zero operands to the last triple, so the image stores exactly 16 elements.
+The group boundary preserves the scale domain. At D=128 and WG=8 this gives
+64 chains × 6 triples × 2 DSP58s = 768 DSP58s for the dot products.
+
 **Scales.** Group g's scale area starts at `a = ssa + g*srs`:
 
 | WF | row j's Sw | row j's data of the area's block kk |

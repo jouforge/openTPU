@@ -145,3 +145,38 @@ def test_host_float_weights(fmt):
     expected = Q.dequantize_mxu(rows, scales, fmt, 384)
     got = Q.quantize(x, "mx-" + fmt)
     np.testing.assert_array_equal(got.deq, expected)
+
+
+def test_mmf_window(have_verilator):
+    """Cross an eight-tile window and all six-sum rotations, including a shared K tail."""
+    from opentpu import target as T
+
+    cfg = T.config("v80", DRAM_BYTES=1 << 22)
+    d, wg, kb = cfg.D, cfg.WG, 4
+    n, m = 8 * cfg.MCOLS + 3, 2
+    rng = np.random.default_rng(128)
+    x = rng.normal(size=(m, kb * d)).astype(np.float32)
+    w = rng.normal(size=(n, kb * d)).astype(np.float32)
+    w[:, -(d // 2):] = 0
+    dram = np.zeros(cfg.DRAM_BYTES, np.uint8)
+    dram[:x.nbytes] = x.ravel().view(np.uint8)
+    prog = [I.ld(0, 0, x.size), I.qact(0, m, 0, kb, kb * d, afmt="fp16")]
+    dst, stride = 4096, n + 3
+    for fmt, base in (("fp16", 1 << 16), ("fp4", 1 << 18)):
+        tail = fmt == "fp4"
+        data, scales = Q.quantize_grouped(w, fmt, wg, d)
+        if tail:
+            data = Q.kt_rows(data, wg, d)
+            scales = Q.kt_scales(scales, fmt, kb, wg)
+        scale = base + data.nbytes
+        dram[base:scale] = Q.hash_rows(data, base, wg, d).ravel()
+        dram[scale:scale+scales.nbytes] = scales.ravel()
+        prog.append(I.mm(base, scale, dst, n, kb, data.shape[1], stride, m, 0, scales.shape[1],
+                         wf=I.WFORMATS[fmt], grp=Q.grp_r(fmt, wg), afmt="fp16", kt=tail,
+                         acc=tail, rmax=True))
+        # Preserve both the FP16 output and the accumulation with the FP4 tail.
+        prog.append(I.st(36864 if tail else 32768, dst, (m + 1) * stride))
+    prog.append(I.halt())
+    ref = Machine(cfg, [prog], [dram.copy()]).run().slices[0]
+    actual, _, _ = rtlsim.run(cfg, [prog], [dram.copy()], uarch=T.sim_uarch("v80"), axi=True, stall=25)
+    np.testing.assert_array_equal(actual[0], ref.dram)

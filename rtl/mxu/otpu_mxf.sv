@@ -1,6 +1,7 @@
-// Floating MXU. One FP32 MAC per stationary column, one streamed element a cycle. Six
-// independent sums cover the cell latency. A completed row reduces them in slot order,
-// then applies Sa, Sw and the optional old output. All arithmetic uses the tech MAC.
+// Floating MXU. Broadcast one activation block to MCOLS independent output channels.
+// Each column has D spatial MACs with six ordered partial sums. Issue consecutive
+// output tiles while earlier tiles traverse the array. Between K blocks the window
+// drains before its partials are read again. Port B returns its tagged reads in order.
 module otpu_mxf
   import otpu_pkg::*;
   import otpu_fp::*;
@@ -26,68 +27,69 @@ module otpu_mxf
   input  logic                   t_take, t_lost, t_gnt,
   input  logic [31:0]            t_q
 );
-  localparam int DL = $clog2(D), LG = (WG > 1) ? $clog2(WG) : 0;
+  localparam int DL = $clog2(D), LG = $clog2(WG);
   localparam int CW = MCOLS > 1 ? $clog2(MCOLS) : 1;
-  localparam int LAT = 6;
-  typedef enum logic [4:0] {IDLE, ROW_START, PLAN, ADDRESS, REQUEST, RECEIVE, ACT_WAIT,
-                            TERMS, DRAIN, REDUCE, SCALE_A, SCALE_W, ACCUM, MAC_WAIT,
-                            READ_OLD, READ_ALPHA, READ_WAIT, READ_DATA, WRITE, MAX_WRITE} state_t;
-  state_t state, op;
+  localparam int LAT = 6, PIPE = LAT * ((D+LAT-1)/LAT);
+  localparam int SLOTS = 8, TW = $clog2(SLOTS);
+  localparam int LW = $clog2(4*MCOLS);
+  typedef enum logic [4:0] {IDLE, WINDOW, ACT_READ, ACT_WAIT, ACT_LATCH, TILE, BASE,
+                            PLAN, ADDRESS, REQUEST, RETURN_WAIT, ISSUE, DRAIN, EP_TILE,
+                            REDUCE, SCALE_A, SCALE_W, ACCUM, MAC_WAIT, READ_OLD,
+                            READ_ALPHA, READ_WAIT, READ_DATA, WRITE, MAX_WRITE} state_t;
   typedef enum logic [1:0] {SW, META, WEIGHT0, WEIGHT1} fetch_t;
+  typedef struct packed {
+    fetch_t        kind;
+    logic [CW-1:0] col;
+    logic [DL-1:0] offset;
+  } tag_t;
+  state_t state, op;
   fetch_t fetch;
   cmd_t c;
   wire [2:0] wf = c.flags[6:4];
   wire four = wf inside {3'd1, 3'd2, 3'd3};
-  wire wide = wf == 3'd4 || wf == 3'd5;
-  wire grouped = c.lg != 0;
-  wire kt = grouped && c.w5[0];
+  wire wide = wf inside {3'd4, 3'd5};
+  wire grouped = c.lg != 0, kt = grouped && c.w5[0];
   wire unit = c.flags[0], acc = c.flags[1], rmax = c.flags[2], ascale = c.flags[3];
-  logic [15:0] n;
-  logic [7:0] k, r0;
-  logic [DL-1:0] i;
-  logic [CW-1:0] j;
-  wire [7:0] kb = c.w4[23:16], m = c.w6[23:16];
-  wire tail = kt && k == kb - 1'b1;
-  wire [15:0] group_n = n >> c.lg;
-  wire odd = kt && group_n[0];
-  wire [15:0] row_n = n & ((16'd1 << c.lg) - 1'b1);
+  wire need_meta = !wf[2] && !unit && !c.flags[7];
+  wire [7:0] kb = c.w4[23:16];
+  logic [7:0] row, k, wait_n;
+  logic [15:0] base_n;
+  logic [TW-1:0] tile;
+  logic [CW-1:0] col;
+  wire [16:0] tile_n = 17'(base_n) + 17'(tile)*MCOLS;
+  wire [16:0] n = tile_n + 17'(col);
+  wire last_col = int'(col)+1 == MCOLS || n+1 >= 17'(c.w4[15:0]);
+  wire last_tile = (&tile) || tile_n+MCOLS >= 17'(c.w4[15:0]);
+  wire last_window = tile_n+MCOLS >= 17'(c.w4[15:0]);
+  wire tail = kt && k == kb-1'b1;
+  wire [15:0] group_n = 16'(n >> c.lg);
+  wire [15:0] row_n = 16'(n) & ((16'd1 << c.lg)-1'b1);
   wire [15:0] lane = four && grouped ? row_n >> 1 : row_n;
-  wire last_j = int'(j) + 1 == MCOLS || int'(r0) + int'(j) + 1 >= int'(m);
-  wire last_n = n + 16'd1 == c.w4[15:0];
-  wire [31:0] stride = 32'(c.w6[15:0]);
-  logic [31:0] row_off, max_off, row0, max0, alpha0, old_addr;
-  // Prepare the first addresses while the MAC runs. TMEM takes a registered address
-  // on every read/write cycle, including consecutive granted lanes of an epilogue.
-  always_ff @(posedge clk) begin
-    row_off <= 32'(r0) * stride;
-    max_off <= 32'(m) * stride;
-    row0 <= c.w3 + row_off + 32'(n);
-    max0 <= c.w3 + max_off + 32'(r0);
-    alpha0 <= c.w2 + 32'(r0);
-  end
-  logic [AW-1:0] data_base, scale_base, sw_addr, meta_addr, chunk, addr;
-  logic [AW-1:0] waddr0, waddr1;
-  logic [DL-1:0] offset;
-  logic [D*8-1:0] w0, w1;
-  logic [63:0] meta;
-  f32_t sw;
-  logic [7:0] wait_n;
   wire [AW-1:0] step = AW'(D) << (grouped ? LG : 0);
+  logic [AW-1:0] data_base, scale_base, chunk, sw_addr, meta_addr, waddr0, waddr1;
   function automatic logic [AW-1:0] lane_addr(input logic [AW-1:0] base, input logic [15:0] ln);
     logic [AW-1:0] h;
     h = '0;
     if (CHASH && WG > 1 && grouped)
-      for (int b = DL + LG; b < AW; b++) h[(b-DL-LG) % ((LG == 0) ? 1 : LG)] ^= base[b];
+      for (int b = DL+LG; b < AW; b++) h[(b-DL-LG) % ((LG == 0) ? 1 : LG)] ^= base[b];
     return base + ((AW'(ln) ^ h) << DL);
   endfunction
+  logic [AW-1:0] addr;
+  always_comb case (fetch)
+    SW:      addr = sw_addr;
+    META:    addr = meta_addr;
+    WEIGHT0: addr = waddr0;
+    default: addr = waddr1;
+  endcase
   assign b_req = state == REQUEST;
   assign b_addr = WA'((addr & ~AW'(D-1)) >> 2);
   assign act_blk = 16'(c.w6[31:24]) + 16'(k);
-  assign act_grp = 8'(int'(r0) / MCOLS);
-  for (genvar col = 0; col < MCOLS; col++)
-    assign act_ren[col] = state == PLAN && int'(r0) + col < int'(m);
+  assign act_grp = 8'(int'(row) / MCOLS);
+  wire [CW-1:0] bank = CW'(int'(row) % MCOLS);
+  for (genvar j = 0; j < MCOLS; j++)
+    assign act_ren[j] = state == ACT_READ && int'(bank) == j;
 
-  // Decode the stored integer factor v * 2^-d exactly into binary32, with openTPU FTZ.
+  // The QACT integer record stores a signed coefficient times 2^-d.
   function automatic f32_t int_scale(input logic signed [15:0] v, input logic [7:0] d);
     logic [15:0] mag, norm;
     logic [3:0] top;
@@ -96,9 +98,9 @@ module otpu_mxf
     top = '0;
     for (int b = 0; b < 16; b++)
       if (mag[b]) top = 4'(b);
-    norm = mag << (4'd15 - top);
+    norm = mag << (4'd15-top);
     e = 8'd127 + 8'(top);
-    return (mag == 0 || e <= d) ? {v[15], 31'd0} : {v[15], (e - d), norm[14:0], 8'd0};
+    return (mag == 0 || e <= d) ? {v[15],31'd0} : {v[15],(e-d),norm[14:0],8'd0};
   endfunction
   function automatic logic signed [7:0] dec4(input logic [3:0] x, input bit e2m1);
     logic signed [7:0] mag;
@@ -111,219 +113,271 @@ module otpu_mxf
     endcase
     return x[3] ? -mag : mag;
   endfunction
-  logic [15:0] code;
-  logic [7:0] dw, nv;
-  logic [5:0] mult;
-  logic [DL-1:0] ix;
-  always_comb begin
-    ix = i;
-    if (wide) ix = i << 1;
-    else if (four && !grouped) ix = {k[0], i[DL-1:1]};
-    if (tail) ix[DL-1] = odd;
-    code = 16'(w0 >> (8*int'(ix)));
-    if (wide && i[DL-1]) code = 16'(w1 >> (8*int'(ix)));
-    dw = meta[7:0];
-    mult = four ? meta[8 + 6*int'(i[DL-1 -: 2]) +: 6] : 6'd1;
-    nv = meta[8*int'(i[DL-1 -: 3]) +: 8];
-    if (wf == 3'd3) begin
-      dw = 8'd15 - ((nv[6:3] == 0) ? 8'd1 : 8'(nv[6:3]));
-      mult = {2'd0, |nv[6:3], nv[2:0]};
-    end
-    if (unit || c.flags[7]) begin dw = '0; mult = 6'd1; end
-  end
 
-  // Three input stages: select a byte pair from the weight beat, decode its code and
-  // block multiplier, then normalize a signed integer coefficient into binary32.
-  logic [15:0] code1;
-  logic [2:0] wf1;
-  logic hi1, four1, zero1, zero2, float2;
-  logic [7:0] dw1, dw2;
-  logic [5:0] mult1;
-  logic signed [7:0] wc1;
-  logic signed [15:0] coeff2;
-  f32_t fweight2, weight_r;
-  always_comb
-    wc1 = four1 ? dec4(hi1 ? code1[7:4] : code1[3:0], wf1 != 3'd1) : $signed(code1[7:0]);
-  always_ff @(posedge clk) begin
-    code1 <= code; wf1 <= wf; four1 <= four; hi1 <= grouped ? n[0] : i[0];
-    dw1 <= dw; mult1 <= mult; zero1 <= tail && i[DL-1];
-    coeff2 <= 16'(wc1) * $signed({1'b0, mult1});
-    fweight2 <= act_unpack(code1, 4'(wf1) - 4'd3);
-    dw2 <= dw1; float2 <= wf1[2]; zero2 <= zero1;
-    weight_r <= zero2 ? F_ZERO : float2 ? fweight2 : int_scale(coeff2, dw2);
-  end
-
-  logic [2:0] phase, phase1, phase2, term_slot, ri, delay_n;
-  logic [1:0] decode_v;
-  logic term_v, read_alpha;
-  logic [LAT-1:0] pv;
-  logic [2:0] slot [LAT];
-  f32_t sa [MCOLS], sum [MCOLS], old [MCOLS], alpha [MCOLS], mx [MCOLS], p [MCOLS];
-  f32_t part [MCOLS][LAT];
-  always_ff @(posedge clk) begin
-    decode_v <= rst ? '0 : {decode_v[0], state == TERMS};
-    term_v <= !rst && decode_v[1];
-    phase1 <= phase; phase2 <= phase1; term_slot <= phase2;
-    pv <= rst ? '0 : {pv[LAT-2:0], term_v};
-    slot[0] <= term_slot;
-    for (int l = 1; l < LAT; l++) slot[l] <= slot[l-1];
-  end
-  for (genvar col = 0; col < MCOLS; col++) begin : g_col
-    wire [63:0] rec = act_scale[64*col +: 64];
-    wire [3:0] fmt = (rec[63:36] == ACT_MARK[31:4]) ? rec[35:32] : AF_INT;
-    wire [15:0] raw = {act_high[8*(col*D + int'(i)) +: 8], act_low[8*(col*D + int'(i)) +: 8]};
-    logic [15:0] raw1;
-    logic [7:0] da1;
-    logic [3:0] fmt1;
-    f32_t ar2, ar, a, b, cv;
+  logic [63:0] rec;
+  f32_t sa;
+  f32_t activation [D];
+  wire [3:0] af = (rec[63:36] == ACT_MARK[31:4]) ? rec[35:32] : AF_INT;
+  for (genvar i = 0; i < D; i++) begin : g_act
+    logic [15:0] raw;
     always_ff @(posedge clk) begin
-      raw1 <= raw; fmt1 <= fmt; da1 <= rec[32 + 8*int'(i[DL-1 -: 2]) +: 8];
-      ar2 <= fmt1 == AF_INT ? int_scale(16'($signed(raw1[7:0])), da1) : act_unpack(raw1, fmt1);
-      ar <= ar2;
-      if (state == ACT_WAIT && k == 0) sa[col] <= rec[31:0];
-      if (state == ROW_START)
-        for (int l = 0; l < LAT; l++) part[col][l] <= F_ZERO;
-      else if (pv[LAT-1]) part[col][slot[LAT-1]] <= p[col];
+      raw <= {act_high[8*(int'(bank)*D+i) +: 8], act_low[8*(int'(bank)*D+i) +: 8]};
+      if (state == ACT_LATCH)
+        activation[i] <= af == AF_INT ? int_scale(16'($signed(raw[7:0])), rec[32+8*(i/(D/4)) +: 8])
+                                      : act_unpack(raw, af);
+    end
+  end
+  always_ff @(posedge clk) begin
+    rec <= act_scale[64*int'(bank) +: 64];
+    if (state == ACT_LATCH && k == 0) sa <= rec[31:0];
+  end
+
+  // A tile stays allocated until its last reply has passed the weight decoder.
+  // At most four requests per column. Pointers keep an additional wrap bit.
+  tag_t tags [1<<LW];
+  logic [LW:0] sent, received;
+  wire tag_t reply = tags[received[LW-1:0]];
+  wire take_reply = b_rvalid && received != sent && state inside {BASE,PLAN,ADDRESS,REQUEST,RETURN_WAIT};
+  logic [63:0] meta [MCOLS];
+  f32_t scale [SLOTS][MCOLS];
+  wire [D*8-1:0] aligned = b_rdata >> (8*int'(reply.offset));
+  logic [D*8-1:0] beat;
+  logic [63:0] factors;
+  logic [CW-1:0] dest [3];
+  logic [2:0] dv, upper;
+  logic nibble, tail_odd;
+  always_ff @(posedge clk) begin
+    if (state == TILE || rst) begin sent <= '0; received <= '0; end
+    else begin
+      if (b_req && b_gnt) begin
+        tags[sent[LW-1:0]] <= '{fetch, col, addr[DL-1:0]};
+        sent <= sent+1'b1;
+      end
+      if (take_reply) begin
+        received <= received+1'b1;
+        case (reply.kind)
+          SW:   scale[tile][reply.col] <= aligned[31:0];
+          META: meta[reply.col] <= aligned[63:0];
+          default: ;
+        endcase
+      end
+    end
+    dv <= rst ? '0 : {dv[1:0], take_reply && reply.kind inside {WEIGHT0,WEIGHT1}};
+    upper <= {upper[1:0],reply.kind == WEIGHT1};
+    dest[0] <= reply.col; dest[1] <= dest[0]; dest[2] <= dest[1];
+    beat <= b_rdata;
+    factors <= meta[reply.col];
+    nibble <= 1'(tile_n + 17'(reply.col));
+    tail_odd <= 1'((tile_n + 17'(reply.col)) >> c.lg);
+  end
+
+  // Keep the eight independent tiles in local weight RAM. A MAC reads its tile
+  // when the preceding group of six has produced its partial. The activation
+  // block is shared by the entire window and stays live until the array drains.
+  logic [PIPE-1:0][TW-1:0] slot;
+  f32_t weight [MCOLS][D];
+  for (genvar i = 0; i < D; i++) begin : g_decode
+    wire [7:0] byte_w = beat[8*i +: 8];
+    wire [7:0] tail_w = tail_odd ? beat[8*(D/2+i%(D/2)) +: 8] : beat[8*(i%(D/2)) +: 8];
+    wire [7:0] packed_w = k[0] ? beat[8*(D/2+i/2) +: 8] : beat[8*(i/2) +: 8];
+    wire [7:0] w = tail ? tail_w : four && !grouped ? packed_w : byte_w;
+    wire [3:0] half_w = (grouped ? nibble : 1'(i)) ? w[7:4] : w[3:0];
+    wire [7:0] nv = factors[8*(i/(D/8)) +: 8];
+    logic signed [7:0] val;
+    logic [5:0] mult;
+    logic [7:0] dw, dw_q;
+    logic [15:0] code;
+    logic signed [15:0] coeff;
+    f32_t fw;
+    always_ff @(posedge clk) begin
+      val <= four ? dec4(half_w, wf != 3'd1) : $signed(w);
+      mult <= !need_meta || !four ? 6'd1 : wf == 3'd3 ? {2'd0,|nv[6:3],nv[2:0]}
+                                                     : factors[8+6*(i/(D/4)) +: 6];
+      dw <= !need_meta ? 8'd0 : wf == 3'd3 ? 8'd15-(nv[6:3]==0 ? 8'd1 : 8'(nv[6:3])) : factors[7:0];
+      code <= wide ? beat[16*(i%(D/2)) +: 16] : {8'd0,byte_w};
+      coeff <= 16'(val) * $signed({1'b0,mult});
+      dw_q <= dw;
+      fw <= act_unpack(code, 4'(wf)-4'd3);
+    end
+    wire [31:0] word = tail && i >= D/2 ? F_ZERO : wf[2] ? fw : int_scale(coeff,dw_q);
+    wire [TW-1:0] read_slot;
+    if (i < LAT) assign read_slot = tile;
+    else assign read_slot = slot[(i/LAT)*LAT-1];
+    for (genvar j = 0; j < MCOLS; j++) begin : g_col
+      (* ram_style = "distributed" *) f32_t mem [SLOTS];
+      always_ff @(posedge clk)
+        if (dv[2] && int'(dest[2]) == j && (!wide || upper[2] == (i >= D/2)))
+          mem[tile] <= word;
+      assign weight[j][i] = mem[read_slot];
+    end
+  end
+
+  // After a D-element block the six returned slots start at absolute phase D mod 6.
+  // Keep that relative order between blocks and rotate only for the ISA's final fold.
+  logic [PIPE-1:0] valid;
+  logic [2:0] zero_slot, ri, folds, delay_n;
+  f32_t old [MCOLS], sum [MCOLS], ep [MCOLS], alpha, row_max;
+  f32_t partial [MCOLS][LAT][SLOTS];
+  function automatic logic [2:0] next_slot(input logic [2:0] s);
+    return s == 5 ? 3'd0 : s+1'b1;
+  endfunction
+  wire epilogue = state inside {REDUCE,SCALE_A,SCALE_W,ACCUM};
+  always_ff @(posedge clk) begin
+    valid <= rst ? '0 : {valid[PIPE-2:0],state == ISSUE};
+    slot <= {slot[PIPE-2:0],tile};
+  end
+  for (genvar j = 0; j < MCOLS; j++) begin : g_col
+    f32_t seed [LAT], result [LAT], ea, eb, ec;
+    for (genvar s = 0; s < LAT; s++) begin : g_part
+      assign seed[s] = k == 0 ? F_ZERO : partial[j][s][tile];
+      always_ff @(posedge clk)
+        if (valid[PIPE-1]) partial[j][s][slot[PIPE-1]] <= result[s];
     end
     always_comb begin
-      a = ar; b = weight_r;
-      cv = pv[LAT-1] && slot[LAT-1] == term_slot ? p[col] : part[col][term_slot];
+      ea = F_ONE; eb = partial[j][ri][tile]; ec = sum[j];
       case (state)
-        REDUCE: begin a = F_ONE; b = part[col][ri]; cv = sum[col]; end
-        // Adding -0 to a product preserves the sign of a product flushed to zero.
-        SCALE_A: begin a = sum[col]; b = sa[col]; cv = 32'h80000000; end
-        SCALE_W: begin a = sum[col]; b = sw; cv = 32'h80000000; end
-        ACCUM: begin a = old[col]; b = ascale ? alpha[col] : F_ONE; cv = sum[col]; end
+        SCALE_A: begin ea = sum[j]; eb = sa; ec = 32'h80000000; end
+        SCALE_W: begin ea = sum[j]; eb = unit ? F_ONE : scale[tile][j]; ec = 32'h80000000; end
+        ACCUM: begin ea = old[j]; eb = ascale ? alpha : F_ONE; end
         default: ;
       endcase
     end
-    otpu_fp_mac u_mac (.clk, .en(1'b1), .a, .b, .c(cv), .p(p[col]));
+    otpu_mxf_dot #(.D(D)) u_dot (.clk, .a(activation), .b(weight[j]), .seed, .result,
+                                 .epilogue, .ea, .eb, .ec, .ep(ep[j]));
     always_ff @(posedge clk) begin
-      if (state == DRAIN && decode_v == 0 && !term_v && pv == 0) sum[col] <= part[col][0];
-      if (state == MAC_WAIT && delay_n == 0) sum[col] <= p[col];
-      if (state == WRITE && t_gnt && int'(j) == col)
-        mx[col] <= (n == 0) ? sum[col] : fp_max(mx[col], sum[col]);
-      if (state == READ_DATA && int'(j) == col) begin
-        if (read_alpha) alpha[col] <= t_q;
-        else old[col] <= t_q;
-      end
+      if (state == EP_TILE) sum[j] <= partial[j][zero_slot][tile];
+      if (state == MAC_WAIT && delay_n == 0) sum[j] <= ep[j];
+      if (state == READ_DATA && op == READ_OLD && int'(col) == j) old[j] <= t_q;
     end
   end
-  assign t_re = state inside {READ_OLD, READ_ALPHA};
-  assign t_we = state inside {WRITE, MAX_WRITE};
-  assign t_data = state == MAX_WRITE ? mx[j] : sum[j];
 
+  logic [31:0] row_start, max_addr;
+  assign t_re = state inside {READ_ALPHA,READ_OLD};
+  assign t_we = state inside {WRITE,MAX_WRITE};
+  assign t_data = state == MAX_WRITE ? row_max : sum[col];
   always_ff @(posedge clk) begin
+    row_start <= c.w3 + 32'(row)*32'(c.w6[15:0]);
+    max_addr <= c.w3 + 32'(c.w6[23:16])*32'(c.w6[15:0]) + 32'(row);
     done <= 1'b0;
     if (rst) state <= IDLE;
     else case (state)
-      IDLE: if (start) begin
-        c <= cmd; r0 <= '0; n <= '0;
-        state <= ROW_START;
-      end
-      ROW_START: begin
-        k <= '0; phase <= '0;
-        data_base <= AW'(cmd_a(c, 1)) + AW'(kt ? group_n >> 1 : group_n) * AW'(c.w5 & ~32'd1);
-        scale_base <= AW'(cmd_a(c, 2)) + AW'(group_n) * AW'(c.w7);
+      IDLE: if (start) begin c <= cmd; row <= '0; base_n <= '0; state <= WINDOW; end
+      WINDOW: begin k <= '0; zero_slot <= '0; state <= ACT_READ; end
+      ACT_READ: begin tile <= '0; wait_n <= 8'(ASK+2); state <= ACT_WAIT; end
+      ACT_WAIT: if (wait_n == 0) state <= ACT_LATCH; else wait_n <= wait_n-1'b1;
+      ACT_LATCH: state <= TILE;
+      TILE: begin col <= '0; state <= BASE; end
+      BASE: begin
+        data_base <= AW'(cmd_a(c,1)) + AW'(kt ? group_n >> 1 : group_n)*AW'(c.w5 & ~32'd1);
+        scale_base <= AW'(cmd_a(c,2)) + AW'(group_n)*AW'(c.w7);
         state <= PLAN;
       end
       PLAN: begin
         logic [AW-1:0] ci, entry, header;
-        ci = wide ? AW'(k) << 1 : (four && !grouped) ? AW'(k >> 1) : AW'(k);
-        if (odd && !tail) ci = ci + AW'(kb);
-        chunk <= data_base + (ci << (DL + (grouped ? LG : 0)));
+        ci = wide ? AW'(k) << 1 : four && !grouped ? AW'(k >> 1) : AW'(k);
+        if (kt && group_n[0] && !tail) ci = ci + AW'(kb);
+        chunk <= data_base + (ci << (DL+(grouped ? LG : 0)));
         sw_addr <= scale_base + (AW'(row_n) << 2);
         header = AW'(4) << c.lg;
         if (wf == 3'd3) header = (grouped ? AW'(8) : AW'(16)) << c.lg;
         else if (four && !grouped) header = AW'(8);
-        entry = AW'(c.w4[31:24]) + (odd ? (tail ? '0 : AW'(k) + 1'b1) : AW'(k));
+        entry = AW'(c.w4[31:24]) + (kt && group_n[0] ? (tail ? '0 : AW'(k)+1'b1) : AW'(k));
         entry = (entry << c.lg) + AW'(row_n);
-        meta_addr <= scale_base + header + (entry << ((wf == 3'd3) ? 3 : four ? 2 : 0));
-        fetch <= (!unit && k == 0) ? SW : (!unit && !c.flags[7]) ? META : WEIGHT0;
-        if (unit) sw <= F_ONE;
-        wait_n <= 8'(ASK + 1);
+        meta_addr <= scale_base + header + (entry << (wf == 3'd3 ? 3 : four ? 2 : 0));
+        fetch <= !unit && k == 0 ? SW : need_meta ? META : WEIGHT0;
         state <= ADDRESS;
       end
       ADDRESS: begin
-        waddr0 <= lane_addr(chunk, lane);
-        waddr1 <= lane_addr(chunk + step, lane);
-        case (fetch)
-          SW: addr <= sw_addr;
-          META: addr <= meta_addr;
-          WEIGHT0: addr <= lane_addr(chunk, lane);
-          default: addr <= lane_addr(chunk + step, lane);
-        endcase
+        waddr0 <= lane_addr(chunk,lane);
+        waddr1 <= lane_addr(chunk+step,lane);
         state <= REQUEST;
       end
-      REQUEST: if (b_gnt) begin offset <= addr[DL-1:0]; state <= RECEIVE; end
-      RECEIVE: if (b_rvalid) begin
+      REQUEST: if (b_gnt) begin
         case (fetch)
-          SW: begin
-            sw <= b_rdata[8*int'(offset) +: 32];
-            fetch <= c.flags[7] ? WEIGHT0 : META;
-            addr <= c.flags[7] ? waddr0 : meta_addr;
-            state <= REQUEST;
-          end
-          META: begin
-            meta <= 64'(b_rdata >> (8*int'(offset)));
-            fetch <= WEIGHT0; addr <= waddr0; state <= REQUEST;
-          end
-          WEIGHT0: begin
-            w0 <= b_rdata;
-            if (wide) begin fetch <= WEIGHT1; addr <= waddr1; state <= REQUEST; end
-            else state <= ACT_WAIT;
-          end
-          WEIGHT1: begin w1 <= b_rdata; state <= ACT_WAIT; end
+          SW: fetch <= need_meta ? META : WEIGHT0;
+          META: fetch <= WEIGHT0;
+          default: if (fetch == WEIGHT0 && wide) fetch <= WEIGHT1;
+                   else if (!last_col) begin col <= col+1'b1; state <= BASE; end
+                   else state <= RETURN_WAIT;
         endcase
       end
-      ACT_WAIT: if (wait_n == 0) begin i <= '0; state <= TERMS; end
-      TERMS: begin
-        i <= i + 1'b1;
-        phase <= (phase == 3'(LAT-1)) ? '0 : phase + 1'b1;
-        if (&i) begin
-          if (k == kb - 1'b1) state <= DRAIN;
-          else begin k <= k + 1'b1; state <= PLAN; end
-        end
+      RETURN_WAIT: if (received == sent && dv == 0) state <= ISSUE;
+      ISSUE: if (last_tile) state <= DRAIN;
+             else begin tile <= tile+1'b1; state <= TILE; end
+      DRAIN: if (valid == 0) begin
+        zero_slot <= 3'((int'(zero_slot)+LAT-(D%LAT))%LAT);
+        if (k+1'b1 == kb) begin tile <= '0; state <= EP_TILE; end
+        else begin k <= k+1'b1; state <= ACT_READ; end
       end
-      DRAIN: if (decode_v == 0 && !term_v && pv == 0) begin ri <= 1; state <= REDUCE; end
+      EP_TILE: begin
+        folds <= 1; ri <= next_slot(zero_slot); col <= '0; state <= REDUCE;
+      end
       REDUCE, SCALE_A, SCALE_W, ACCUM: begin op <= state; delay_n <= 3'(LAT-1); state <= MAC_WAIT; end
-      MAC_WAIT: if (delay_n != 0) delay_n <= delay_n - 1'b1;
+      MAC_WAIT: if (delay_n != 0) delay_n <= delay_n-1'b1;
                 else case (op)
-                  REDUCE: if (ri == 3'(LAT-1)) state <= SCALE_A;
-                          else begin ri <= ri + 1'b1; state <= REDUCE; end
+                  REDUCE: if (folds == LAT-1) state <= SCALE_A;
+                          else begin folds <= folds+1'b1; ri <= next_slot(ri); state <= REDUCE; end
                   SCALE_A: state <= SCALE_W;
                   SCALE_W: begin
-                    j <= '0; old_addr <= row0; t_addr <= row0;
-                    state <= acc ? READ_OLD : WRITE;
+                    t_addr <= acc && ascale ? c.w2+32'(row) : row_start+32'(tile_n);
+                    state <= acc ? (ascale ? READ_ALPHA : READ_OLD) : WRITE;
                   end
-                  default: begin j <= '0; t_addr <= row0; state <= WRITE; end
+                  default: begin t_addr <= row_start+32'(tile_n); state <= WRITE; end
                 endcase
-      READ_OLD, READ_ALPHA: if (t_take) begin
-        read_alpha <= state == READ_ALPHA;
-        state <= t_lost ? READ_WAIT : READ_DATA;
-      end
+      READ_OLD, READ_ALPHA: if (t_take) begin op <= state; state <= t_lost ? READ_WAIT : READ_DATA; end
       READ_WAIT: if (!t_lost) state <= READ_DATA;
-      READ_DATA: if (ascale && !read_alpha) begin t_addr <= alpha0 + 32'(j); state <= READ_ALPHA; end
-                 else if (last_j) begin j <= '0; state <= ACCUM; end
-                 else begin
-                   j <= j + 1'b1; old_addr <= old_addr + stride; t_addr <= old_addr + stride;
-                   state <= READ_OLD;
-                 end
-      WRITE, MAX_WRITE: if (t_gnt) begin
-        if (!last_j) begin
-          j <= j + 1'b1;
-          t_addr <= t_addr + ((state == MAX_WRITE) ? 32'd1 : stride);
-        end else begin
-          j <= '0;
-          if (!last_n) begin n <= n + 1'b1; state <= ROW_START; end
-          else if (rmax && state == WRITE) begin t_addr <= max0; state <= MAX_WRITE; end
-          else if (int'(r0) + MCOLS < int'(m)) begin r0 <= r0 + 8'(MCOLS); n <= '0; state <= ROW_START; end
-          else begin done <= 1'b1; state <= IDLE; end
-        end
+      READ_DATA: if (op == READ_ALPHA) begin alpha <= t_q; t_addr <= row_start+32'(tile_n); state <= READ_OLD; end
+                 else if (last_col) begin col <= '0; state <= ACCUM; end
+                 else begin col <= col+1'b1; t_addr <= t_addr+1'b1; state <= READ_OLD; end
+      WRITE: if (t_gnt) begin
+        row_max <= n == 0 ? sum[col] : fp_max(row_max,sum[col]);
+        if (!last_col) begin col <= col+1'b1; t_addr <= t_addr+1'b1; end
+        else if (!last_tile) begin tile <= tile+1'b1; state <= EP_TILE; end
+        else if (!last_window) begin base_n <= base_n+16'(SLOTS*MCOLS); state <= WINDOW; end
+        else if (rmax) begin t_addr <= max_addr; state <= MAX_WRITE; end
+        else if (row+1'b1 < c.w6[23:16]) begin row <= row+1'b1; base_n <= '0; state <= WINDOW; end
+        else begin done <= 1'b1; state <= IDLE; end
+      end
+      MAX_WRITE: if (t_gnt) begin
+        if (row+1'b1 < c.w6[23:16]) begin row <= row+1'b1; base_n <= '0; state <= WINDOW; end
+        else begin done <= 1'b1; state <= IDLE; end
       end
       default: state <= IDLE;
     endcase
-    if (state inside {ADDRESS, REQUEST, RECEIVE, ACT_WAIT} && wait_n != 0) wait_n <= wait_n - 1'b1;
+  end
+endmodule
+
+
+// A column of the floating array consumes a complete K block on each issue.
+// Lane i continues the FP32 partial from lane i-6. Its weight port follows the
+// same tile through the array. Activations are stationary for the whole window.
+// The last six products are the inputs in K order for the next block, including
+// when D is not a multiple of six. The first cell also runs the drained epilogue.
+module otpu_mxf_dot
+  import otpu_fp::*;
+#(parameter int D = 128) (
+  input  logic clk,
+  input  f32_t a [D], b [D], seed [6],
+  output f32_t result [6],
+  input  logic epilogue,
+  input  f32_t ea, eb, ec,
+  output f32_t ep
+);
+  localparam int LAT = 6, STAGES = (D + LAT - 1) / LAT;
+  f32_t p [D];
+  for (genvar i = 0; i < D; i++) begin : g_k
+    f32_t cr;
+    if (i < LAT) assign cr = seed[i];
+    else assign cr = p[i-LAT];
+    otpu_fp_mac u_mac (.clk, .en(1'b1), .a(i == 0 && epilogue ? ea : a[i]),
+                       .b(i == 0 && epilogue ? eb : b[i]), .c(i == 0 && epilogue ? ec : cr),
+                       .p(p[i]));
+  end
+  assign ep = p[0];
+  for (genvar s = 0; s < LAT; s++) begin : g_result
+    localparam int I = D - LAT + s;
+    otpu_skew #(.W(32), .N((STAGES-1-I/LAT)*LAT)) u_align (
+      .clk, .en(1'b1), .d(p[I]), .q(result[s]));
   end
 endmodule
 
